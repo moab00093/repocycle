@@ -834,5 +834,21 @@ class OfflineAndLLMControls(unittest.TestCase):
         self.assertEqual(plan["block_index"], 1)
         self.assertEqual(plan["kind"], "patch")
 
+    def test_has_output_error_and_ps_exit_code_propagation(self):
+        import os, repo_cycle as _rc
+
+        self.assertTrue(_rc.has_output_error("Traceback (most recent call last):\n  File x\nAssertionError: bad"))
+        self.assertTrue(_rc.has_output_error("FAILED (failures=1)"))
+        self.assertTrue(_rc.has_output_error("CategoryInfo : InvalidOperation"))
+        self.assertFalse(_rc.has_output_error(
+            "[stderr]\ntest_error_logger_records_refusal_reason ... ok\n---\nRan 1 test in 0.01s\n\nOK"
+        ))
+
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                ps_code = 'python -c "import sys; sys.exit(2)"\nif ($LASTEXITCODE -eq 0) { Write-Output "ok" }'
+                rc, _, _ = _rc.run_snippet(ps_code, "powershell", Path(tmp), 20)
+                self.assertEqual(rc, 2)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

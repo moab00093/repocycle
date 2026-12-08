@@ -52,6 +52,7 @@ if not logger.handlers:
 
 def _sys_excepthook(exc_type, exc_value, exc_tb):
     logger.critical("Uncaught main-thread exception", exc_info=(exc_type, exc_value, exc_tb))
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
 
 
 def _thread_excepthook(args):
@@ -2610,7 +2611,12 @@ def run_snippet(
             script = Path(tmpdir) / "snippet.ps1"
             header = "" if _needs_bare_start(code) else \
                 "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-            script.write_text(header + code, encoding="utf-8-sig", newline="")
+            trailer = (
+                "\n$__rc_ok = $?\n"
+                "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+                "if (-not $__rc_ok) { exit 1 }\n"
+            )
+            script.write_text(header + code.rstrip("\r\n") + trailer, encoding="utf-8-sig", newline="")
             cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
 
         proc = subprocess.Popen(
@@ -2670,6 +2676,23 @@ def run_snippet(
         if on_proc:
             on_proc(None)
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+_OUTPUT_ERROR_RE = re.compile(
+    r"^Traceback \(most recent call last\):|"
+    r"^(?:AssertionError|SyntaxError|IndentationError|TabError|"
+    r"ModuleNotFoundError|ImportError|FileNotFoundError|PermissionError|"
+    r"RuntimeError|ValueError|TypeError|NameError|KeyError|AttributeError|OSError):|"
+    r"^FAILED\s+\((?:failures|errors)=|"
+    r"^=+\s+.*\b\d+\s+(?:failed|errors?)\b|"
+    r"FullyQualifiedErrorId\s*:|"
+    r"CategoryInfo\s*:",
+    re.MULTILINE,
+)
+
+
+def has_output_error(out: str) -> bool:
+    return bool(out and _OUTPUT_ERROR_RE.search(out))
 
 
 def _fresh(path: Path, start_ts: float) -> bool:
@@ -4030,11 +4053,12 @@ class RepoCycleApp:
                 )
                 if self.stopping or run_id in self._cancelled_exec_ids:
                     return
+                has_err = (rc != 0) or (kind not in ("inspect", "repo_map") and has_output_error(out))
                 reply, note = compose_reply(kind, rc, out, start_ts, int(CFG.get("max_output_chars", 60000)))
                 elapsed = time.perf_counter() - t0
-                logger.info("Executed kind=%s rc=%s in %.2fs (%s)", kind, rc, elapsed, note)
-                self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id, label, kind)))
-                if rc != 0 and out and not self.stopping and allow_triage:
+                logger.info("Executed kind=%s rc=%s has_err=%s in %.2fs (%s)", kind, rc, has_err, elapsed, note)
+                self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id, label, kind, has_err)))
+                if has_err and out and not self.stopping and allow_triage:
                     triage = triage_failure(out)
                     if triage:
                         self.ui_queue.put(("triage", (run_id, triage)))
@@ -4082,7 +4106,8 @@ class RepoCycleApp:
         self._launch_execution(code, runner, "other", f"tests: {label}")
 
     def _apply_execution(self, payload):
-        rc, reply, note, run_id, label, kind = payload
+        rc, reply, note, run_id, label, kind = payload[:6]
+        has_err = payload[6] if len(payload) > 6 else (rc != 0)
         if self.stopping or run_id in self._cancelled_exec_ids:
             return
         self._flush_stream_chunks()
@@ -4091,14 +4116,14 @@ class RepoCycleApp:
         if self.plan is not None:
             self._set_run_enabled(True)
         seq = get_clip_seq()
-        if not (kind in ("inspect", "repo_map") and rc == 0):
+        if not (kind in ("inspect", "repo_map") and not has_err):
             if seq != -1 and seq != self.last_seq and seq not in self.own_seqs:
                 note += " | ⚠ something you copied during the run was replaced - re-copy it"
         self.set_clipboard(reply)
         self._set_box(reply)
         self._push_history(f"Reply (exit={rc}): {label[:28]}", reply, reply)
         self._refresh_git_pill_async()
-        if rc == 0:
+        if not has_err:
             self._set_info(f"Done (exit=0). {note}. Paste into AI Studio.", _YARU["green"])
             if self.toast.state() == "normal":
                 self.show_toast(
@@ -4106,10 +4131,11 @@ class RepoCycleApp:
                     color=_YARU["green"], border=_YARU["green"], show_run=False, auto_hide_ms=4500,
                 )
         else:
-            self._set_info(f"Failed (exit={rc}). {note}", _YARU["red"])
+            err_lbl = f"exit={rc}" if rc != 0 else "error in output, exit=0"
+            self._set_info(f"Failed ({err_lbl}). {note}", _YARU["red"])
             if self.toast.state() == "normal":
                 self.show_toast(
-                    f"✗ Failed (exit={rc}) - Output copied\n{note}",
+                    f"✗ Failed ({err_lbl}) - Output copied\n{note}",
                     color=_YARU["red"], border=_YARU["red"], show_run=False, auto_hide_ms=8000,
                 )
 
