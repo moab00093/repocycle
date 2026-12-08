@@ -620,5 +620,49 @@ class Enhancements(unittest.TestCase):
         # Normal Python expressions must not be redacted
         self.assertIn("token = info.strip()", ctx)
 
+    def test_config_write_aborts_on_invalid_json(self):
+        orig_cfg_path = r.CONFIG_PATH
+        orig_cfg = dict(r.CFG)
+        orig_repo = r.REPO_DIR
+        try:
+            bad_cfg = self.repo / "config.json"
+            bad_raw = '{\n  "model": "minicpm5-2b",\n}\n'  # trailing comma
+            bad_cfg.write_text(bad_raw, encoding="utf-8")
+            r.CONFIG_PATH = bad_cfg
+
+            with self.assertRaises(ValueError):
+                r.set_config_bool("auto_run_inspects", False)
+            with self.assertRaises(ValueError):
+                r.set_repo_dir(str(self.repo))
+            # Broken file must remain completely intact (never overwritten with {})
+            self.assertEqual(bad_cfg.read_text(encoding="utf-8"), bad_raw)
+        finally:
+            r.CONFIG_PATH = orig_cfg_path
+            r.CFG.clear()
+            r.CFG.update(orig_cfg)
+            r.REPO_DIR = orig_repo
+
+    def test_empty_repo_dir_and_empty_source_title_hints(self):
+        orig_cfg_path = r.CONFIG_PATH
+        orig_cfg = dict(r.CFG)
+        orig_repo = r.REPO_DIR
+        try:
+            cfg_file = self.repo / "config.json"
+            cfg_file.write_text('{"repo_dir": ""}', encoding="utf-8")
+            r.CONFIG_PATH = cfg_file
+            r.init_config()
+            self.assertFalse(r.REPO_DIR.is_dir())
+            with self.assertRaises(ValueError):
+                r.set_repo_dir("")
+
+            self.assertFalse(r.is_known_source_title("AI Studio - Google Chrome", []))
+            self.assertFalse(r.is_known_source_title("Windows PowerShell", ["AI Studio"]))
+            self.assertTrue(r.is_known_source_title("AI Studio - Google Chrome", ["AI Studio"]))
+        finally:
+            r.CONFIG_PATH = orig_cfg_path
+            r.CFG.clear()
+            r.CFG.update(orig_cfg)
+            r.REPO_DIR = orig_repo
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

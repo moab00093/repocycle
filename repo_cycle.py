@@ -111,26 +111,40 @@ def load_config() -> dict:
 def init_config() -> None:
     global CFG, REPO_DIR, _CACHED_MODEL_ID
     CFG = load_config()
-    REPO_DIR = Path(str(CFG["repo_dir"]))
+    raw_repo = str(CFG.get("repo_dir") or "").strip()
+    REPO_DIR = Path(raw_repo) if raw_repo else (BASE_DIR / "__repo_dir_not_configured__")
     _CACHED_MODEL_ID = None
+
+
+def _update_config_atomic(updates: dict) -> dict:
+    """Read existing config.json strictly (never wipe on parse error) and write updates atomically."""
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise ValueError(f"config.json could not be parsed and was not modified: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError("config.json must contain a JSON object; aborted write")
+    else:
+        data = {}
+
+    data.update(updates)
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
+    return data
 
 
 def set_repo_dir(path: str) -> Path:
     """Switch the active repo and persist it to config.json (other keys are preserved)."""
     global REPO_DIR
-    p = Path(os.path.normpath(path))
+    raw = str(path or "").strip()
+    if not raw:
+        raise ValueError("Repo folder path cannot be empty")
+    p = Path(os.path.normpath(raw))
     if not p.is_dir():
         raise ValueError(f"Not a folder: {p}")
-    try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {}
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    data["repo_dir"] = str(p)
-    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, CONFIG_PATH)  # atomic: a crash can never leave a half-written config
+    _update_config_atomic({"repo_dir": str(p)})
     REPO_DIR = p
     CFG["repo_dir"] = str(p)
     logger.info("repo_dir set to %s", p)
@@ -140,20 +154,20 @@ def set_repo_dir(path: str) -> Path:
 def set_config_bool(key: str, value: bool) -> bool:
     """Update a boolean flag in CFG and persist it atomically to config.json."""
     val = bool(value)
-    try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {}
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    data[key] = val
-    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, CONFIG_PATH)
+    _update_config_atomic({key: val})
     CFG[key] = val
     logger.info("%s set to %s", key, val)
     return val
 
+
+def is_known_source_title(title: str, hints: list[str] | None = None) -> bool:
+    """True only when source_title_hints is non-empty and matches the foreground window title."""
+    src_hints = CFG.get("source_title_hints", []) if hints is None else hints
+    cleaned = [str(h).strip().lower() for h in (src_hints or []) if str(h).strip()]
+    if not cleaned:
+        return False
+    tl = (title or "").lower()
+    return any(h in tl for h in cleaned)
 
 # === WIN32 HELPERS ===
 user32 = kernel32 = None
@@ -3230,7 +3244,10 @@ class RepoCycleApp:
             set_config_bool("allow_dirty_tree", val)
         except Exception as e:
             logger.warning("Could not persist allow_dirty_tree: %s", e)
-            CFG["allow_dirty_tree"] = val
+            self.allow_dirty_var.set(bool(CFG.get("allow_dirty_tree", False)))
+            self._set_info(f"Config save aborted: {e}", _YARU["red"])
+            messagebox.showerror("Config Error", f"Could not save setting:\n{e}", parent=self.root)
+            return
         self._set_info(
             "Allow dirty tree: ON (patch prompts override clean-tree rule)" if val
             else "Allow dirty tree: OFF (clean git tree required by patch rule)",
@@ -3243,7 +3260,10 @@ class RepoCycleApp:
             set_config_bool("auto_run_inspects", val)
         except Exception as e:
             logger.warning("Could not persist auto_run_inspects: %s", e)
-            CFG["auto_run_inspects"] = val
+            self.auto_inspect_var.set(bool(CFG.get("auto_run_inspects", True)))
+            self._set_info(f"Config save aborted: {e}", _YARU["red"])
+            messagebox.showerror("Config Error", f"Could not save setting:\n{e}", parent=self.root)
+            return
         self._set_info(
             "Auto-run Inspects: ON (safe inspect/repo_map copies from AI Studio run automatically)" if val
             else "Auto-run Inspects: OFF (all snippets wait for Run)",
@@ -3261,8 +3281,7 @@ class RepoCycleApp:
         self.last_seq = seq
 
     def _is_known_source(self, title: str) -> bool:
-        hints = [h.lower() for h in CFG.get("source_title_hints", []) if str(h).strip()]
-        return not hints or any(h in title.lower() for h in hints)
+        return is_known_source_title(title)
 
     def _poll_clipboard(self):
         try:

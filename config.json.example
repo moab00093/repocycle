@@ -1,23 +1,23 @@
 {
-  "llm_url": "http://127.0.0.1:1234/v1/chat/completions",
-  "model": "minicpm5-2b",
-  "context_length": 12288,
-  "eval_batch_size": 512,
-  "no_think_prefill": false,
-  "llm_params": {
-    "temperature": 0.7,
-    "top_p": 0.95,
-    "min_p": 0.0,
-    "reasoning_effort": "none"
-  },
-  "python_exe": "",
-  "source_title_hints": [
-    "chat"
-  ],
-  "exec_timeout_sec": 600,
-  "max_output_chars": 60000,
-  "confirm_dangerous": false,
-  "stop_lm_studio_on_exit": true,
-  "allow_dirty_tree": true,
-  "repo_dir": ""
+    "llm_url":  "http://127.0.0.1:1234/v1/chat/completions",
+    "model":  "minicpm5-2b",
+    "context_length":  12288,
+    "eval_batch_size":  512,
+    "no_think_prefill":  false,
+    "llm_params":  {
+                       "temperature":  0.7,
+                       "top_p":  0.95,
+                       "min_p":  0.0,
+                       "reasoning_effort":  "none"
+                   },
+    "python_exe":  "",
+    "source_title_hints":  [
+                               "chat"
+                           ],
+    "exec_timeout_sec":  600,
+    "max_output_chars":  60000,
+    "confirm_dangerous":  true,
+    "stop_lm_studio_on_exit":  true,
+    "allow_dirty_tree":  false,
+    "repo_dir":  ""
 }
