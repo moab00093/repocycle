@@ -515,9 +515,139 @@ def find_dangers(code: str) -> list[str]:
     return [label for label, rx in _DANGER_RE if rx.search(code)]
 
 
-_HARMLESS_CTX_CLEANUP_RE = re.compile(
-    r"(?im)(?:^|[;\n]\s*)Remove-Item\s+(?:-LiteralPath\s+|-Path\s+)?[\"']?(?:\.\\)?__ctx\.py[\"']?(?=\s*(?:[;\r\n}]|$))"
+_PS_REPO_MAP_ALLOW_RE = re.compile(
+    r"""^\s*(?:python3?|py)\s+-m\s+scripts\.repo_map"""
+    r"""(?:\s*(?:;|\r?\n)\s*if\s*\(\s*\$LASTEXITCODE\s*-eq\s*0\s*\)\s*\{\s*"""
+    r"""Get-Content\s+(?:-LiteralPath\s+|-Path\s+)?["']?repo_structure\.txt["']?(?:\s+-Raw|\s+-Encoding\s+UTF8)*\s*\|\s*Set-Clipboard"""
+    r"""\s*;?\s*\})?\s*$""",
+    re.IGNORECASE,
 )
+
+_PS_CTX_WRAPPER_RE = re.compile(
+    r"""^\s*\$code\s*=\s*@'\r?\n(?P<py>.*?)\r?\n'@\s*(?:;|\r?\n)\s*"""
+    r"""(?:\[IO\.File\]::WriteAllText\(\s*["'](?:\$PWD[/\\])?__ctx\.py["']\s*,\s*\$code"""
+    r"""(?:\s*,\s*(?:\(New-Object\s+Text\.UTF8Encoding\s+\$false\)|\[Text\.UTF8Encoding\]::new\(\$false\)|\[Text\.Encoding\]::UTF8))?\s*\)|"""
+    r"""Set-Content\s+(?:-[A-Za-z]+\s+\S+\s+)*["']?(?:\.\\)?__ctx\.py["']?\s+\$code)\s*(?:;|\r?\n)\s*"""
+    r"""(?:python3?|py)\s+(?:-u\s+)?__ctx\.py\s*(?:;|\r?\n)\s*"""
+    r"""if\s*\(\s*\$LASTEXITCODE\s*-eq\s*0\s*\)\s*\{\s*"""
+    r"""Get-Content\s+(?:-LiteralPath\s+|-Path\s+)?["']?inspect_ctx\.txt["']?(?:\s+-Raw|\s+-Encoding\s+UTF8)*\s*\|\s*Set-Clipboard"""
+    r"""(?:\s*(?:;|\r?\n)\s*Remove-Item\s+(?:-LiteralPath\s+|-Path\s+)?["']?(?:\.\\)?__ctx\.py["']?)?\s*;?\s*\}\s*$""",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_SAFE_INSPECT_MODULES = {
+    "pathlib", "re", "json", "ast", "os", "os.path",
+    "math", "collections", "itertools", "fnmatch", "textwrap", "difflib",
+}
+_SAFE_INSPECT_CALLS = {
+    "Path", "print", "len", "range", "enumerate", "min", "max", "sorted", "reversed",
+    "zip", "map", "filter", "any", "all", "sum", "abs", "round", "int", "float",
+    "str", "bool", "list", "dict", "set", "tuple", "repr", "isinstance", "open",
+}
+_SAFE_INSPECT_ATTRS = {
+    # pathlib / os.path / os read-only
+    "Path", "read_text", "read_bytes", "write_text", "exists", "is_file", "is_dir",
+    "iterdir", "glob", "rglob", "resolve", "relative_to", "suffix", "stem", "name",
+    "parts", "parent", "parents", "stat", "st_size", "with_suffix", "as_posix", "match",
+    "walk", "path", "relpath", "basename", "dirname", "splitext", "isfile", "isdir",
+    "listdir", "scandir", "sep", "altsep", "curdir",
+    # re / json / ast / math
+    "compile", "search", "fullmatch", "findall", "finditer", "sub", "split",
+    "IGNORECASE", "MULTILINE", "DOTALL", "I", "M", "S",
+    "loads", "dumps", "parse", "FunctionDef", "AsyncFunctionDef", "ClassDef",
+    "lineno", "end_lineno", "decorator_list", "body", "ceil", "floor",
+    # str / list / dict / set / match helpers
+    "splitlines", "strip", "lstrip", "rstrip", "lower", "upper", "startswith",
+    "endswith", "find", "rfind", "index", "count", "replace", "join", "rsplit",
+    "format", "encode", "decode", "append", "extend", "insert", "pop", "get",
+    "items", "keys", "values", "add", "update", "sort", "copy", "clear",
+    "group", "groups", "start", "end", "span",
+}
+
+
+def _is_path_inspect_ctx(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if not (isinstance(node.func, ast.Name) and node.func.id == "Path"):
+        return False
+    if len(node.args) != 1 or node.keywords:
+        return False
+    arg0 = node.args[0]
+    return isinstance(arg0, ast.Constant) and arg0.value == "inspect_ctx.txt"
+
+
+def _is_safe_open_call(node: ast.Call) -> bool:
+    if len(node.args) > 2:
+        return False
+    mode = "r"
+    if len(node.args) == 2:
+        if not isinstance(node.args[1], ast.Constant) or not isinstance(node.args[1].value, str):
+            return False
+        mode = node.args[1].value
+    for kw in node.keywords:
+        if kw.arg == "mode":
+            if not isinstance(kw.value, ast.Constant) or not isinstance(kw.value.value, str):
+                return False
+            mode = kw.value.value
+        elif kw.arg not in ("encoding", "errors", "newline"):
+            return False
+    return mode in ("r", "rt", "rb")
+
+
+def _extract_safe_ctx_python(code: str, runner: str) -> str | None:
+    if runner == "python":
+        return code
+    if runner == "powershell":
+        m = _PS_CTX_WRAPPER_RE.match(code)
+        if not m:
+            return None
+        py_body = m.group("py")
+        if re.search(r"(?m)^'@", py_body):
+            return None
+        return py_body
+    return None
+
+
+def _is_safe_inspect_python_ast(py_code: str) -> bool:
+    try:
+        tree = ast.parse(py_code)
+    except SyntaxError:
+        return False
+
+    local_fns = {
+        n.name for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name not in _SAFE_INSPECT_CALLS
+    }
+    allowed_names = _SAFE_INSPECT_CALLS | local_fns
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _SAFE_INSPECT_MODULES:
+                    return False
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or (node.module or "") not in _SAFE_INSPECT_MODULES:
+                return False
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("_") or node.attr not in _SAFE_INSPECT_ATTRS:
+                return False
+            if node.attr == "write_text" and not _is_path_inspect_ctx(node.value):
+                return False
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                if fn.id not in allowed_names:
+                    return False
+                if fn.id == "open" and not _is_safe_open_call(node):
+                    return False
+            elif isinstance(fn, ast.Attribute):
+                if fn.attr.startswith("_") or fn.attr not in _SAFE_INSPECT_ATTRS:
+                    return False
+                if fn.attr == "write_text" and not _is_path_inspect_ctx(fn.value):
+                    return False
+            else:
+                return False
+    return True
 
 
 def should_auto_run_inspect(
@@ -527,18 +657,22 @@ def should_auto_run_inspect(
     known_source: bool,
     repo_dir: Path,
 ) -> bool:
-    """True only for safe, read-only inspect/repo_map copies coming from a known source."""
+    """Strict allowlist: auto-run ONLY exact repo_map or AST-verified __ctx.py inspect scripts."""
     if not CFG.get("auto_run_inspects", True):
         return False
     if not from_watcher or not known_source or not repo_dir.is_dir():
         return False
-    if plan.get("kind") not in ("inspect", "repo_map"):
+    if not [h for h in (CFG.get("source_title_hints") or []) if str(h).strip()]:
         return False
-    if plan.get("risk") == "high":
+    kind = plan.get("kind")
+    if kind not in ("inspect", "repo_map") or plan.get("risk") == "high":
         return False
-    scrubbed = _HARMLESS_CTX_CLEANUP_RE.sub("", code)
-    return len(find_dangers(scrubbed)) == 0
-
+    if kind == "repo_map":
+        return bool(_PS_REPO_MAP_ALLOW_RE.match(code))
+    py_body = _extract_safe_ctx_python(code, plan.get("runner", ""))
+    if py_body is None:
+        return False
+    return _is_safe_inspect_python_ast(py_body)
 
 # === LLM ===
 CLASSIFY_SCHEMA = {
