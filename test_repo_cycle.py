@@ -664,5 +664,116 @@ class Enhancements(unittest.TestCase):
             r.CFG.update(orig_cfg)
             r.REPO_DIR = orig_repo
 
+    def test_utf8_bom_python_symbols_and_no_optional_locks(self):
+        (self.repo / "bom_mod.py").write_bytes(
+            b"\xef\xbb\xbfdef bom_ok():\n    return 7\n"
+        )
+        repo_map, ctx, _ = r.build_ctx_map_and_dump(
+            self.repo,
+            targets=[{"file": "bom_mod.py", "symbol": "bom_ok", "start": 0, "end": 0, "reason": "bom"}],
+        )
+        self.assertNotIn("!parse_error", repo_map)
+        self.assertIn("bom_ok", repo_map)
+        self.assertNotIn("\ufeff", ctx)
+        self.assertIn("1: def bom_ok():", ctx)
+
+        # Verify _git passes --no-optional-locks
+        seen_cmds = []
+        orig_run = r.subprocess.run
+
+        class FakeRes:
+            returncode = 0
+            stdout = ""
+
+        def fake_run(cmd, **_kw):
+            seen_cmds.append(cmd)
+            return FakeRes()
+
+        r.subprocess.run = fake_run
+        try:
+            r._git(["status", "--porcelain"])
+        finally:
+            r.subprocess.run = orig_run
+        self.assertEqual(seen_cmds[0][:2], ["git", "--no-optional-locks"])
+
+    def test_scout_context_cancellation(self):
+        res = r.scout_context("anything", self.repo, is_cancelled=lambda: True)
+        self.assertTrue(res.get("cancelled"))
+        self.assertFalse((self.repo / "inspect_ctx.txt").exists())
+
+    def test_jsx_lexing_and_single_method_index(self):
+        (self.repo / "Comp.jsx").write_text(
+            "function C() {\n"
+            "  return (<p>hi</p>);\n"
+            "}\n"
+            "function D() {\n"
+            "  return (<Tag a={1} />);\n"
+            "}\n"
+            "function E() {\n"
+            "  return 3;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (self.repo / "cls.py").write_text(
+            "class Worker:\n"
+            "    def run_task(self):\n"
+            "        return 1\n",
+            encoding="utf-8",
+        )
+        _map, fidx = r.scan_repo(self.repo)
+        jsx_syms = {n: sp for n, sp in fidx["Comp.jsx"]["symbols"]}
+        self.assertEqual(jsx_syms["C"], (1, 3))
+        self.assertEqual(jsx_syms["D"], (4, 6))
+        self.assertEqual(jsx_syms["E"], (7, 9))
+
+        # Same-line closing JSX tag followed by }
+        (self.repo / "OneLine.jsx").write_text(
+            "function C() { return (<p>hi</p>); }\n"
+            "function D() { return 2; }\n",
+            encoding="utf-8",
+        )
+        _map2, fidx2 = r.scan_repo(self.repo)
+        ol_syms = {n: sp for n, sp in fidx2["OneLine.jsx"]["symbols"]}
+        self.assertEqual(ol_syms["C"], (1, 1))
+        self.assertEqual(ol_syms["D"], (2, 2))
+
+        # Python method indexed once as Worker.run_task (no duplicate short entry), yet short lookup still resolves
+        cls_names = [n for n, _ in fidx["cls.py"]["symbols"]]
+        self.assertEqual(cls_names.count("Worker.run_task"), 1)
+        self.assertEqual(cls_names.count("run_task"), 0)
+        self.assertEqual(r._ranges_for_target({"symbol": "run_task"}, fidx["cls.py"]), [(2, 3)])
+
+    def test_node_with_tests_dir_runs_npm_and_400_overflow_no_retry(self):
+        orig_cmd = r.CFG.get("test_cmd", "")
+        try:
+            r.CFG["test_cmd"] = ""
+            (self.repo / "package.json").write_text("{}", encoding="utf-8")
+            (self.repo / "tests").mkdir()
+            self.assertEqual(r.detect_test_command(self.repo)[2], "npm test")
+        finally:
+            r.CFG["test_cmd"] = orig_cmd
+
+        # Verify HTTP 400 context overflow aborts immediately (1 attempt, not 3)
+        import io, urllib.error
+        attempts = []
+        orig_post = r._post_json
+        orig_model = r.CFG.get("model")
+
+        def fake_post(url, payload, timeout=60.0):
+            attempts.append(payload)
+            raise urllib.error.HTTPError(
+                url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"Prompt exceeds maximum context length"}')
+            )
+
+        r._post_json = fake_post
+        r.CFG["model"] = "test-model"
+        try:
+            with self.assertRaises(RuntimeError):
+                r.call_local_llm("sys", "usr", json_mode=True)
+        finally:
+            r._post_json = orig_post
+            r.CFG["model"] = orig_model
+        self.assertEqual(len(attempts), 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

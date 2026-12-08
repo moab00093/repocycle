@@ -874,7 +874,9 @@ def call_local_llm(
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:300]}"
             logger.warning("LLM %s", last_err)
-            if e.code != 400 or "unload" in last_err.lower():
+            err_l = last_err.lower()
+            no_retry = any(k in err_l for k in ("unload", "context", "n_ctx", "token", "exceed", "too long", "not found"))
+            if e.code != 400 or no_retry:
                 raise RuntimeError(last_err) from e
         except urllib.error.URLError as e:
             _CACHED_MODEL_ID = None
@@ -972,9 +974,10 @@ CTX_MAXF, CTX_MAXTOT, CTX_WIN, CTX_MAXSPAN = 500_000, 200_000, 15, 200
 _GENERIC_KW = {
     "get", "set", "data", "item", "items", "self", "cls", "true", "false", "none", "null", "undefined",
     "return", "import", "from", "const", "let", "var", "function", "async", "await", "class",
-    "the", "and", "for", "with", "this", "that", "into", "when", "they", "them", "dont", "doesnt",
-    "should", "shouldnt", "cannot", "cant", "could", "would", "something", "awkward", "bugs", "bug",
-    "fix", "move", "moved", "spot", "same", "other", "all", "way", "down", "rule", "rules", "logic", "system", "object", "objects", "placement", "position", "positioning",
+    "the", "and", "for", "with", "this", "that", "into", "when", "they", "them",
+    "dont", "doesnt", "should", "shouldnt", "cannot", "cant", "could", "would",
+    "fix", "bug", "bugs", "issue", "issues", "rule", "rules", "logic", "system",
+    "object", "objects", "file", "files", "code", "error", "same", "other", "all",
 }
 _TARGET_MAX_LINES = 600
 _DEFAULT_WHOLE_LINES = 160
@@ -1010,7 +1013,7 @@ def _js_lex_line(line: str, state: dict) -> tuple[str, int, int]:
     in_regex = False
     regex_class = False
     last_sig = state["last_sig"]
-    regex_prev_chars = set("(=,:;[!&|?{}~^+-*%<>")
+    regex_prev_chars = set("(=,:;[!&|?{}~^+-*%")
 
     while i < n:
         ch = line[i]
@@ -1083,7 +1086,7 @@ def _js_lex_line(line: str, state: dict) -> tuple[str, int, int]:
             out.append("`")
             i += 1
             continue
-        if ch == "/" and (last_sig == "" or last_sig in regex_prev_chars):
+        if ch == "/" and nxt != ">" and last_sig != "<" and (last_sig == "" or last_sig in regex_prev_chars):
             in_regex = True
             regex_class = False
             i += 1
@@ -1190,8 +1193,6 @@ def _scan_js_symbols(lines: list[str]) -> tuple[list[tuple[int, int]], list[tupl
             continue
         spans.append((s, e))
         symbols.append((name, (s, e)))
-        if "." in name:
-            symbols.append((name.split(".", 1)[1], (s, e)))
         map_rows.append(f"{pad}L{s}-{e}: {name}")
     return spans, symbols, map_rows
 
@@ -1393,7 +1394,7 @@ def scan_repo(repo_dir: Path) -> tuple[str, dict[str, dict]]:
             if sz > CTX_MAXF:
                 continue
 
-            txt = p.read_text(encoding="utf-8", errors="ignore")
+            txt = p.read_text(encoding="utf-8-sig", errors="ignore")
             lines = txt.splitlines()
             rel = os.path.relpath(p, repo_dir)
             rel_key = rel.replace("\\", "/")
@@ -1415,7 +1416,6 @@ def scan_repo(repo_dir: Path) -> tuple[str, dict[str, dict]]:
                                         dir_rows.append("      L%d-%d: %s" % (ms, m.end_lineno, m.name))
                                         spans.append((ms, m.end_lineno))
                                         symbols.append((f"{n.name}.{m.name}", (ms, m.end_lineno)))
-                                        symbols.append((m.name, (ms, m.end_lineno)))
                 except Exception as e:
                     dir_rows.append("    !parse_error: %s" % e)
             elif ext in (".js", ".mjs", ".ts", ".tsx", ".jsx"):
@@ -1528,7 +1528,7 @@ def build_ctx_map_and_dump(
                 dumps.append("### %s L%d-%d\n%s" % (entry["rel"], a, b, block))
 
     ag = repo_dir / "AGENTS.md"
-    agtxt = ag.read_text(encoding="utf-8", errors="ignore")[:30_000] if ag.exists() else "(no AGENTS.md)"
+    agtxt = ag.read_text(encoding="utf-8-sig", errors="ignore")[:30_000] if ag.exists() else "(no AGENTS.md)"
     manifest_parts = []
     if manifest_lines:
         manifest_parts.append("\n".join(manifest_lines))
@@ -1613,7 +1613,7 @@ def _fallback_targets_from_map(task: str, repo_map: str, tokens: list[str]) -> l
 
 def _prompt_char_budget() -> int:
     ctx_len = int(CFG.get("context_length", 12288) or 12288)
-    return min(14_000, max(6_000, int(ctx_len * 0.65)))
+    return min(24_000, max(5_000, int(ctx_len * 0.95)))
 
 
 def _file_only_repo_map(repo_map: str, max_chars: int = 5000) -> str:
@@ -1665,15 +1665,13 @@ def _split_task_goals_fallback(task: str) -> list[dict]:
         toks = _clean_keywords(re.findall(r"[A-Za-z0-9_.-]{3,}", p), limit=8)
         goals.append({
             "symptom": p[:160],
-            "mechanism": "direct keyword match",
             "queries": toks or [p[:25]],
-            "file_hints": [],
         })
     return goals
 
 
 def _symbol_outline_for_p1(repo_map: str, file_index: dict[str, dict] | None = None, max_chars: int = 5500) -> str:
-    """Compact .py/.js symbol-name directory (~2KB) for Stage 1 without CSS/HTML or line-number bloat."""
+    """Compact .py/.js symbol-name directory for Stage 1 without CSS/HTML or line-number bloat."""
     if not file_index:
         return _file_only_repo_map(repo_map, max_chars)
     by_dir: dict[str, list[str]] = {}
@@ -1706,20 +1704,19 @@ def _scout_probe_plan(
     task: str,
     repo_map: str,
     file_index: dict[str, dict] | None = None,
-) -> tuple[list[dict], list[str], str]:
-    """Pass 1: Break task into goals + search queries grounded in .py/.js symbol names."""
+) -> tuple[list[dict], str]:
+    """Pass 1: Split task into distinct goals + search queries grounded in symbol names."""
     t0 = time.perf_counter()
+    budget = _prompt_char_budget()
     sys_prompt = (
-        "Stage 1 codebase scout. Split EVERY distinct bug/requirement into its own goal with 3-6 search terms. "
-        "Reply ONLY with valid JSON.\n"
-        'Example: {"goals":[{"need":"door blocked by shoerack","q":["hitsDoorZone","door","shoerack","_populateRoomFurniture"]},'
-        '{"need":"wall intersection not flush","q":["_applyWallDragDelta","_resolveFloorWallIntersections","flush","drag"]}]}\n'
+        "Stage 1 codebase scout. Split EVERY distinct bug or requirement in Task into its own goal "
+        "with 3-6 search terms. Reply ONLY with valid JSON matching:\n"
+        '{"goals":[{"need":"concise bug or feature description","q":["symbol_or_term"]}]}\n'
         "Rules:\n"
-        "- Check FILES & SYMBOLS below and put matching exact function/method names in 'q' (especially frontend .js methods for 3D/drag/furniture/UI bugs!).\n"
-        "- Never copy example text literally; describe each real bug from Task.\n"
-        "- Do NOT merge separate bugs; avoid generic words like rule, logic, system, object, placement, fix, bug."
+        "- Include exact function/method names from FILES & SYMBOLS in 'q' when they match a goal.\n"
+        "- Do NOT merge separate bugs into 1 goal; avoid generic filler words (fix, bug, rule, logic, system)."
     )
-    outline = _symbol_outline_for_p1(repo_map, file_index, 5500)
+    outline = _symbol_outline_for_p1(repo_map, file_index, int(budget * 0.55))
     user_prompt = f"Task:\n{task.strip()}\n\nFILES & SYMBOLS:\n{outline}"
     fallback_goals = _split_task_goals_fallback(task)
     try:
@@ -1735,29 +1732,24 @@ def _scout_probe_plan(
             if not isinstance(g, dict):
                 continue
             need = str(g.get("need") or g.get("symptom") or "").strip()
-            mech = str(g.get("mechanism") or "").strip()
             raw_q = g.get("q") if g.get("q") is not None else (g.get("queries") or [])
             qs = _clean_keywords([str(x) for x in raw_q], limit=8)
-            hints = [str(x).strip().strip("\"'`") for x in (g.get("file_hints") or []) if str(x).strip()][:4]
             if need.startswith("<") and need.endswith(">"):
                 need = ""
-            if (need or qs) and qs:
-                goals.append({"symptom": need or ", ".join(qs[:3]), "mechanism": mech, "queries": qs, "file_hints": hints})
-        extra = _clean_keywords([str(x) for x in (data.get("extra_queries") or [])], limit=8)
+            if qs:
+                goals.append({"symptom": need or ", ".join(qs[:3]), "queries": qs})
         if goals and not (len(fallback_goals) >= 2 and len(goals) < 2):
             logger.info("Scout Pass 1 (%s, %d chars) took %.2fs -> %d goals",
                         model_id, len(user_prompt), time.perf_counter() - t0, len(goals))
-            return goals, extra, model_id
+            return goals, model_id
         if goals and len(fallback_goals) >= 2:
             logger.warning("Scout Pass 1 collapsed %d clauses into %d goal; using clause split",
                            len(fallback_goals), len(goals))
-            extra = _clean_keywords(extra + [q for g in goals for q in g["queries"]], limit=10)
-            return fallback_goals, extra, model_id
+            return fallback_goals, model_id
     except Exception:
         logger.exception("LLM _scout_probe_plan failed; using deterministic goal split")
 
-    extra = _clean_keywords(re.findall(r"[A-Za-z0-9_.-]{3,}", task), limit=12)
-    return fallback_goals, extra, "fallback"
+    return fallback_goals, "fallback"
 
 def _enclosing_symbol(lineno: int, symbols: list[tuple[str, tuple[int, int]]]) -> tuple[str, int, int] | None:
     best = None
@@ -1773,35 +1765,27 @@ def _enclosing_symbol(lineno: int, symbols: list[tuple[str, tuple[int, int]]]) -
 
 def _build_probe_digest(
     goals: list[dict],
-    extra_queries: list[str],
     file_index: dict[str, dict],
-    max_chars: int = 8500,
+    max_chars: int | None = None,
 ) -> tuple[str, dict[int, list[dict]], set[str], dict[int, dict]]:
     """Probe repo locally (0 ms) and build numbered CANDIDATES [1..N] without dumping files."""
+    if max_chars is None:
+        max_chars = int(_prompt_char_budget() * 0.72)
     goal_terms: dict[int, list[str]] = {}
-    goal_hints: dict[int, list[str]] = {}
     all_terms: list[str] = []
     for gi, g in enumerate(goals):
-        raw_t = list(g.get("queries") or [])
-        if not raw_t:
-            raw_t = re.findall(r"[A-Za-z0-9_.-]{4,}", g.get("symptom") or "")
+        raw_t = list(g.get("queries") or []) or re.findall(r"[A-Za-z0-9_.-]{4,}", g.get("symptom") or "")
         terms = [t.lower() for t in _clean_keywords(raw_t, limit=12)]
         goal_terms[gi] = terms
-        goal_hints[gi] = [h.lower() for h in (g.get("file_hints") or []) if h]
         for t in terms:
             if t not in all_terms:
                 all_terms.append(t)
-    for eq in extra_queries:
-        eql = eq.lower()
-        if eql not in all_terms:
-            all_terms.append(eql)
 
     candidates: list[dict] = []
     goal_hit_counts = {gi: 0 for gi in range(len(goals))}
     matched_files: set[str] = set()
 
     for entry in file_index.values():
-        key_l = entry["key"].lower()
         lines = entry["lines"]
         n_lines = len(lines)
         symbols = entry["symbols"]
@@ -1809,32 +1793,33 @@ def _build_probe_digest(
         is_doc = ext in (".md", ".txt")
         is_test = Path(entry["key"]).name.lower().startswith("test_")
 
-        hint_goals = {gi for gi, hs in goal_hints.items() if any(h in key_l for h in hs)}
         buckets: dict[tuple[str, int, int], dict] = {}
+        span_seen: dict[tuple[int, int], tuple[str, int, int]] = {}
 
         for sym_name, (sa, sb) in symbols:
-            if sb - sa > 900:
+            if sb - sa > 900 or (sa, sb) in span_seen:
                 continue
             sym_l = sym_name.lower()
             matched_sym_goals = set()
             matched_sym_terms = set()
             for gi, terms in goal_terms.items():
                 for t in terms:
-                    if t == sym_l or t in sym_l:
+                    if t in sym_l:
                         matched_sym_goals.add(gi)
                         matched_sym_terms.add(t)
             for t in all_terms:
-                if t == sym_l or t in sym_l:
+                if t in sym_l:
                     matched_sym_terms.add(t)
             if matched_sym_terms:
                 bkey = (sym_name, sa, sb)
+                span_seen[(sa, sb)] = bkey
                 buckets[bkey] = {
                     "file": entry["rel"],
                     "key": entry["key"],
                     "symbol": sym_name,
                     "start": sa,
                     "end": sb,
-                    "goals": matched_sym_goals | hint_goals,
+                    "goals": matched_sym_goals,
                     "terms": matched_sym_terms,
                     "sym_match": True,
                     "previews": [],
@@ -1848,7 +1833,7 @@ def _build_probe_digest(
                 continue
             enc = _enclosing_symbol(lineno, symbols)
             if enc and (enc[2] - enc[1] <= 900):
-                bkey = enc
+                bkey = span_seen.get((enc[1], enc[2]), enc)
             else:
                 win_start = ((lineno - 1) // 40) * 40 + 1
                 win_end = min(n_lines, win_start + 39)
@@ -1862,7 +1847,7 @@ def _build_probe_digest(
                     "symbol": bkey[0],
                     "start": bkey[1],
                     "end": bkey[2],
-                    "goals": set(hint_goals),
+                    "goals": set(),
                     "terms": set(),
                     "sym_match": False,
                     "previews": [],
@@ -1885,10 +1870,9 @@ def _build_probe_digest(
                 len(b["goals"]) * 5
                 + len(b["terms"]) * 3
                 + (16 if b["sym_match"] else 0)
-                + (3 if hint_goals else 0)
                 + min(4, len(b["hit_lines"]))
             )
-            if (is_doc or is_test) and not hint_goals:
+            if is_doc or is_test:
                 score = max(1, score - 5)
             b["score"] = score
             candidates.append(b)
@@ -1973,7 +1957,6 @@ def _dedupe_subsumed_targets(targets: list[dict], file_index: dict[str, dict]) -
         span_total = sum(b - a + 1 for a, b in ranges)
         resolved.append((idx, t, entry["key"], ranges, span_total))
 
-    # Process larger spans first so e.g. _populateRoomFurniture (553L) subsumes duplicate hitsDoorZone (7L)
     ordered = sorted(resolved, key=lambda x: (-x[4], x[0]))
     kept_indices: set[int] = set()
     covered_by_key: dict[str, list[tuple[int, int]]] = {}
@@ -1988,7 +1971,6 @@ def _dedupe_subsumed_targets(targets: list[dict], file_index: dict[str, dict]) -
         covered_by_key[key] = _merge_ranges(cov + ranges)
 
     return [t for idx, t in enumerate(targets) if idx in kept_indices]
-
 
 def _expand_small_helpers(
     targets: list[dict],
@@ -2114,15 +2096,18 @@ def _scout_curate_targets(
     repo_map: str,
     matched_files: set[str],
     indexed: dict[int, dict],
-) -> tuple[str, list[dict], list[dict], list[str], str]:
-    """Pass 2: Pick candidate [ID]s + any missing symbol from REPO MAP (fast decode)."""
+) -> tuple[str, list[dict], list[dict], str]:
+    """Pass 2: Pick candidate [ID]s + any missing symbol from REPO MAP."""
     t0 = time.perf_counter()
+    budget = _prompt_char_budget()
     goal_txt = "\n".join(f"G{i + 1}: {g['symptom']}" for i, g in enumerate(goals))
-    compact_map = _compact_repo_map(repo_map, 6500, priority_files=matched_files)
+    map_budget = max(2200, budget - len(digest) - len(goal_txt) - 1200)
+    compact_map = _compact_repo_map(repo_map, map_budget, priority_files=matched_files)
 
     sys_prompt = (
-        "Stage 2 codebase scout. Select the CANDIDATE [ID]s covering EVERY goal G1..GN (both handlers & helpers), skipping tests/docs.\n"
-        "IMPORTANT: Frontend .js files often contain interactive 3D/drag/drop/wall-snap/furniture/fixture logic—do NOT dismiss .js as 'just rendering' or pick only backend files when frontend candidates match.\n"
+        "Stage 2 codebase scout. Select CANDIDATE [ID]s covering EVERY goal G1..GN (both entry handlers and helpers), "
+        "skipping tests/docs unless relevant.\n"
+        "Match each bug to the layer where the behavior actually executes (e.g. client/UI code vs backend logic).\n"
         "Only use 'extra' if a needed symbol is missing from CANDIDATES. Reply ONLY with valid JSON:\n"
         '{"reasoning":"1-2 short sentences","pick_ids":[1,2,3],"extra":[{"file":"rel/path","symbol":"name"}]}'
     )
@@ -2170,40 +2155,48 @@ def _scout_curate_targets(
                 "reason": "curated extra",
             })
 
-    # Also accept legacy 'targets' field if returned by mocks/models
     if data.get("targets"):
         picked_targets.extend(data.get("targets") or [])
 
     targets = _clean_targets(picked_targets)
-    fb_kws = _clean_keywords([str(x) for x in (data.get("fallback_keywords") or [])], limit=4)
     logger.info("Scout Pass 2 (%s, %d chars) took %.2fs -> %d targets",
                 model_id, len(user_prompt), time.perf_counter() - t0, len(targets))
-    return reasoning, coverage, targets, fb_kws, model_id
+    return reasoning, coverage, targets, model_id
 
 
-def scout_context(task: str, repo_dir: Path, on_stage=None) -> dict:
+def scout_context(task: str, repo_dir: Path, on_stage=None, is_cancelled=None) -> dict:
     """2-Pass Thinking Scout: Decompose -> Local Probe Digest -> Pick IDs -> Slice."""
+    def _cancelled() -> bool:
+        return bool(is_cancelled and is_cancelled())
+
     if on_stage:
         on_stage("Scanning repo symbols (Py/JS/CSS/HTML)...")
     repo_map, file_index = scan_repo(repo_dir)
+    if _cancelled():
+        return {"cancelled": True}
 
     if on_stage:
         on_stage(f"Scout Pass 1/2: Breaking down task with {CFG['model']}...")
-    goals, extra_queries, model_1 = _scout_probe_plan(task, repo_map, file_index=file_index)
+    goals, model_1 = _scout_probe_plan(task, repo_map, file_index=file_index)
+    if _cancelled():
+        return {"cancelled": True}
 
-    digest, by_goal, matched_files, indexed = _build_probe_digest(goals, extra_queries, file_index)
+    digest, by_goal, matched_files, indexed = _build_probe_digest(goals, file_index)
 
-    reasoning, coverage, targets, fb_kws, model_used = "", [], [], [], model_1
-    if model_1 != "fallback":
+    reasoning, coverage, targets, model_used = "", [], [], model_1
+    if model_1 != "fallback" and not _cancelled():
         if on_stage:
             on_stage(f"Scout Pass 2/2: Picking slices with {model_1}...")
         try:
-            reasoning, coverage, targets, fb_kws, model_used = _scout_curate_targets(
+            reasoning, coverage, targets, model_used = _scout_curate_targets(
                 task, goals, digest, repo_map, matched_files, indexed
             )
         except Exception:
             logger.exception("LLM _scout_curate_targets failed; using probe digest candidates")
+    if _cancelled():
+        return {"cancelled": True}
 
+    fb_kws: list[str] = []
     if not targets:
         fallback_t: list[dict] = []
         for gi, gcands in by_goal.items():
@@ -2236,8 +2229,7 @@ def scout_context(task: str, repo_dir: Path, on_stage=None) -> dict:
     if goals:
         note_lines.append("Goals analyzed:")
         for i, g in enumerate(goals, 1):
-            mech = f" -> {g['mechanism']}" if g.get("mechanism") else ""
-            note_lines.append(f"  {i}. {g['symptom']}{mech}")
+            note_lines.append(f"  {i}. {g['symptom']}")
     if coverage:
         note_lines.append("Coverage:")
         for c in coverage:
@@ -2263,7 +2255,6 @@ def scout_context(task: str, repo_dir: Path, on_stage=None) -> dict:
         "coverage": coverage,
         "model_used": model_used,
     }
-
 
 def scout_plan(task: str, repo_map: str) -> tuple[list[dict], list[str], str]:
     """Single-call compatibility wrapper (for direct tests/callers passing only task + repo_map)."""
@@ -2324,7 +2315,7 @@ IGNORABLE_STATUS_FILES = {"repo_structure.txt", "inspect_ctx.txt", "repo_cycle.l
 def _git(args: list[str], timeout: int = 15) -> tuple[int, str] | None:
     try:
         res = subprocess.run(
-            ["git", *args], cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8",
+            ["git", "--no-optional-locks", *args], cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
         )
         return res.returncode, res.stdout
@@ -2494,7 +2485,7 @@ def extract_traceback_context(output: str, repo_dir: Path, radius: int = 12, max
         try:
             if p.stat().st_size > CTX_MAXF:
                 continue
-            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = p.read_text(encoding="utf-8-sig", errors="replace").splitlines()
         except OSError:
             continue
         n = len(lines)
@@ -2529,7 +2520,7 @@ def detect_test_command(repo_dir: Path) -> tuple[str, str, str] | None:
             "python",
             "test_repo_cycle.py",
         )
-    if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file() or (repo_dir / "tests").is_dir():
+    if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file():
         return (
             "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-m', 'pytest']))",
             "python",
@@ -2539,6 +2530,12 @@ def detect_test_command(repo_dir: Path) -> tuple[str, str, str] | None:
         return "cargo test", "powershell", "cargo test"
     if (repo_dir / "package.json").is_file():
         return "npm test", "powershell", "npm test"
+    if (repo_dir / "tests").is_dir():
+        return (
+            "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-m', 'pytest']))",
+            "python",
+            "pytest",
+        )
     return None
 
 
@@ -2726,11 +2723,11 @@ class RepoCycleApp:
     def __init__(self, root: "tk.Tk"):
         self.root = root
         self.root.title(f"Repo Cycle - {CFG['model']}")
-        self.root.geometry("950x645")
-        self.root.minsize(740, 260)
+        self.root.geometry("980x645")
+        self.root.minsize(800, 260)
         self.root.configure(bg=_YARU["bg"])
         self.root.report_callback_exception = self._tk_excepthook
-        self.root.protocol("WM_DELETE_WINDOW", self.stop_all)
+        self.root.protocol("WM_DELETE_WINDOW", self.quit_all)
 
         self.ui_queue: queue.Queue = queue.Queue()
         self.plan: dict | None = None
@@ -2742,6 +2739,8 @@ class RepoCycleApp:
         self.active_proc: subprocess.Popen | None = None
         self._proc_lock = threading.Lock()
         self.run_id = 0
+        self.scout_id = 0
+        self._cancelled_exec_ids: set[int] = set()
 
         self._stream_lock = threading.Lock()
         self._stream_chunks: list[str] = []
@@ -2775,11 +2774,18 @@ class RepoCycleApp:
         )
         self.git_pill.pack(side="left", padx=(0, 8))
 
-        self.stop_btn = self._mk_btn(
-            header, "Stop", self.stop_all,
+        self.quit_btn = self._mk_btn(
+            header, "Quit", self.quit_all,
             bg=_YARU["red"], hover_bg=_YARU["red_hover"], fg="#FFFFFF", bold=True, padx=12, pady=4,
         )
-        self.stop_btn.pack(side="right", padx=(6, 0))
+        self.quit_btn.pack(side="right", padx=(6, 0))
+
+        self.cancel_btn = self._mk_btn(
+            header, "Cancel", self.cancel_run,
+            bg=_YARU["amber"], hover_bg="#B45309", fg="#FFFFFF", bold=True, padx=10, pady=4,
+        )
+        self.cancel_btn.pack(side="right", padx=(6, 0))
+        self.cancel_btn.config(state="disabled", bg=_YARU["disabled_bg"])
 
         self.console_btn = self._mk_btn(
             header, "Console ▲", self.toggle_console,
@@ -3018,6 +3024,10 @@ class RepoCycleApp:
         self._set_btn_enabled(self.scout_btn, not busy)
         self._set_btn_enabled(self.test_btn, not busy)
         self._set_btn_enabled(self.browse_btn, not busy)
+        if busy and not self.stopping:
+            self.cancel_btn.config(state="normal", bg=_YARU["amber"], fg="#FFFFFF")
+        else:
+            self.cancel_btn.config(state="disabled", bg=_YARU["disabled_bg"])
 
     def _set_info(self, text: str, fg: str | None = None):
         color = fg or _YARU["text"]
@@ -3185,7 +3195,7 @@ class RepoCycleApp:
 
     def toggle_console(self):
         self.console_visible = not self.console_visible
-        w = self.root.winfo_width() or 950
+        w = self.root.winfo_width() or 980
         if self.console_visible:
             self.box_frame.pack(fill="both", expand=True)
             self.console_btn.config(text="Console ▲")
@@ -3375,8 +3385,9 @@ class RepoCycleApp:
                     elif kind == "git_pill":
                         self._apply_git_pill(payload)
                     elif kind == "scout_stage":
-                        if not self.stopping:
-                            self._set_info(str(payload), _YARU["blue"])
+                        sid, msg = payload
+                        if not self.stopping and sid == self.scout_id:
+                            self._set_info(str(msg), _YARU["blue"])
                     elif kind == "scout_done":
                         self._apply_scout(payload)
                 except Exception:
@@ -3403,6 +3414,8 @@ class RepoCycleApp:
             messagebox.showinfo("Scout & Copy", "Type a short task description first.", parent=self.root)
             self.task_entry.focus_set()
             return
+        self.scout_id += 1
+        sid = self.scout_id
         self._set_busy_controls(True)
         self._set_run_enabled(False)
         self.hide_toast()
@@ -3415,8 +3428,11 @@ class RepoCycleApp:
                 res = scout_context(
                     task,
                     REPO_DIR,
-                    on_stage=lambda msg: self.ui_queue.put(("scout_stage", msg)),
+                    on_stage=lambda msg: self.ui_queue.put(("scout_stage", (sid, msg))),
+                    is_cancelled=lambda: self.stopping or sid != self.scout_id,
                 )
+                if res.get("cancelled"):
+                    return
                 prompt = compose_scout_prompt(task, res["ctx_text"], allow_dirty=allow_dirty)
                 elapsed = time.perf_counter() - t0
                 logger.info(
@@ -3424,17 +3440,17 @@ class RepoCycleApp:
                     res["model_used"], len(res["goals"]), len(res["targets"]),
                     res["n_blocks"], len(prompt), elapsed,
                 )
-                self.ui_queue.put(("scout_done", (True, prompt, res, elapsed, task)))
+                self.ui_queue.put(("scout_done", (sid, True, prompt, res, elapsed, task)))
             except Exception as e:
                 logger.exception("Scout failed")
-                self.ui_queue.put(("scout_done", (False, str(e), {}, 0.0, task)))
+                self.ui_queue.put(("scout_done", (sid, False, str(e), {}, 0.0, task)))
 
         threading.Thread(target=worker, name="ScoutWorker", daemon=True).start()
 
     def _apply_scout(self, payload):
-        if self.stopping:
+        sid, ok, data, res, elapsed, task = payload
+        if self.stopping or sid != self.scout_id:
             return
-        ok, data, res, elapsed, task = payload
         self._set_busy_controls(False)
         self.plan, self.warnings, self.blocks = None, [], []
         if not ok:
@@ -3579,7 +3595,7 @@ class RepoCycleApp:
                     code, runner, REPO_DIR, float(CFG.get("exec_timeout_sec", 600)),
                     self._set_active_proc, on_output=on_stream,
                 )
-                if self.stopping:
+                if self.stopping or run_id in self._cancelled_exec_ids:
                     return
                 reply, note = compose_reply(kind, rc, out, start_ts, int(CFG.get("max_output_chars", 60000)))
                 elapsed = time.perf_counter() - t0
@@ -3633,9 +3649,9 @@ class RepoCycleApp:
         self._launch_execution(code, runner, "other", f"tests: {label}")
 
     def _apply_execution(self, payload):
-        if self.stopping:
+        rc, reply, note, run_id, label, kind = payload
+        if self.stopping or run_id in self._cancelled_exec_ids:
             return
-        rc, reply, note, _run_id, label, kind = payload
         self._flush_stream_chunks()
         self._streaming_active = False
         self._set_busy_controls(False)
@@ -3670,17 +3686,40 @@ class RepoCycleApp:
             return
         self._set_info(f"{self.info.cget('text')} | Triage: {triage}", _YARU["red"])
 
-    # ---- shutdown ----
-    def stop_all(self):
+    # ---- cancel & shutdown ----
+    def cancel_run(self):
+        if not self.busy or self.stopping:
+            return
+        logger.info("Cancel requested by user (run_id=%s, scout_id=%s)", self.run_id, self.scout_id)
+        self._cancelled_exec_ids.add(self.run_id)
+        self.scout_id += 1
+        was_streaming = self._streaming_active
+        self._flush_stream_chunks()
+        self._streaming_active = False
+        self.hide_toast()
+        self._set_busy_controls(False)
+        if self.plan is not None:
+            self._set_run_enabled(True)
+        if was_streaming:
+            self._append_box("\n\n[cancelled by user]\n")
+        self._set_info("Cancelled active task (app & LM Studio remain running).", _YARU["amber"])
+
+        with self._proc_lock:
+            proc = self.active_proc
+        if proc is not None:
+            threading.Thread(target=kill_tree, args=(proc,), name="CancelKill", daemon=True).start()
+
+    def quit_all(self):
         if self.stopping:
             return
         self.stopping = True
         self._streaming_active = False
-        logger.info("Stop requested by user")
+        logger.info("Quit requested by user")
         self.hide_toast()
         self._set_busy_controls(True)
         self._set_run_enabled(False)
-        self.stop_btn.config(state="disabled", text="Stopping...", bg=_YARU["disabled_bg"])
+        self.cancel_btn.config(state="disabled", bg=_YARU["disabled_bg"])
+        self.quit_btn.config(state="disabled", text="Quitting...", bg=_YARU["disabled_bg"])
         self._set_info("Stopping running tasks & LM Studio...", _YARU["red"])
 
         def worker():
@@ -3691,7 +3730,9 @@ class RepoCycleApp:
             stop_lm_studio()
             self.ui_queue.put(("quit_app", None))
 
-        threading.Thread(target=worker, name="StopWorker", daemon=True).start()
+        threading.Thread(target=worker, name="QuitWorker", daemon=True).start()
+
+    stop_all = quit_all
 
 def main() -> None:
     set_dpi_awareness()
