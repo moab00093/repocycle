@@ -913,6 +913,47 @@ _CTX_IGNORE_NAMES = {
     "inspect_ctx.txt", "__ctx.py", "repo_structure.txt", "repo_cycle.log",
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
 }
+
+_SECRET_EXACT_NAMES = {
+    ".npmrc", ".pypirc", ".netrc", ".htpasswd",
+    "id_rsa", "id_ed25519", "id_dsa", "id_ecdsa",
+}
+_SECRET_EXTS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".der")
+_SECRET_KEY_WORDS = (
+    r"api[_-]?key|secret[_-]?key|access[_-]?key|client[_-]?secret|"
+    r"auth[_-]?token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|"
+    r"private[_-]?key|password|passwd|secret|token|apikey|connection[_-]?string"
+)
+_REDACT_PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|hf_[A-Za-z0-9]{20,})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED]"),
+    (re.compile(rf"""(?i)(["']?[A-Za-z0-9_.-]*(?:{_SECRET_KEY_WORDS})["']?\s*[:=]\s*)(["'])((?:\\.|(?!\2).){{5,}})\2"""), r"\1\2[REDACTED]\2"),
+    (re.compile(rf"(?im)^([ \t]*[A-Za-z0-9_.-]*(?:{_SECRET_KEY_WORDS})\s*[:=]\s*)([^\s\"'#`\[\]{{}}(),;]{{5,}})([ \t]*(?:#.*)?)$"), r"\1[REDACTED]\3"),
+]
+
+
+def _is_secret_file(filename: str) -> bool:
+    fl = filename.strip().lower()
+    if not fl:
+        return False
+    if fl in _SECRET_EXACT_NAMES or fl.startswith(".env"):
+        return True
+    if fl.startswith(("id_rsa.", "id_ed25519.", "id_dsa.", "id_ecdsa.")):
+        return True
+    if fl.endswith(_SECRET_EXTS):
+        return True
+    if "secret" in fl or "credential" in fl:
+        return True
+    return False
+
+
+def redact_secrets(text: str) -> str:
+    """Redact inline API keys, tokens, private keys, and password values from context text."""
+    out = text
+    for rx, repl in _REDACT_PATTERNS:
+        out = rx.sub(repl, out)
+    return out
 CTX_MAXF, CTX_MAXTOT, CTX_WIN, CTX_MAXSPAN = 500_000, 200_000, 15, 200
 _GENERIC_KW = {
     "get", "set", "data", "item", "items", "self", "cls", "true", "false", "none", "null", "undefined",
@@ -1324,6 +1365,7 @@ def scan_repo(repo_dir: Path) -> tuple[str, dict[str, dict]]:
                 f in _CTX_IGNORE_NAMES
                 or f.startswith("_test_")
                 or fl.endswith((".min.js", ".min.css", ".map"))
+                or _is_secret_file(f)
             ):
                 continue
             p = Path(root_dir) / f
@@ -1437,7 +1479,7 @@ def build_ctx_map_and_dump(
         merged = _merge_ranges(raw_ranges)
         covered_by_key[key] = merged
         for a, b in merged:
-            block = "\n".join("%d: %s" % (i, lines[i - 1]) for i in range(a, b + 1))
+            block = redact_secrets("\n".join("%d: %s" % (i, lines[i - 1]) for i in range(a, b + 1)))
             if total + len(block) > CTX_MAXTOT:
                 dumps.append("### TRUNCATED: size cap hit, ask for narrower targets")
                 truncated = True
@@ -1463,7 +1505,7 @@ def build_ctx_map_and_dump(
                 )
             merged = _subtract_ranges(_merge_ranges(ranges), covered_by_key.get(entry["key"], []))
             for a, b in merged:
-                block = "\n".join("%d: %s" % (i, lines[i - 1]) for i in range(a, b + 1))
+                block = redact_secrets("\n".join("%d: %s" % (i, lines[i - 1]) for i in range(a, b + 1)))
                 if total + len(block) > CTX_MAXTOT:
                     dumps.append("### TRUNCATED: size cap hit, ask for narrower keywords")
                     truncated = True
@@ -1822,7 +1864,7 @@ def _build_probe_digest(
             if len(b["previews"]) < 2:
                 snippet = ln.strip()[:85]
                 if snippet:
-                    b["previews"].append(f"L{lineno}: {snippet}")
+                    b["previews"].append(f"L{lineno}: {redact_secrets(snippet)}")
 
         for b in buckets.values():
             score = (
@@ -2353,7 +2395,7 @@ def _resolve_repo_crash_file(raw_ref: str, repo_dir: Path, suffix_cache: dict[st
     ref = str(raw_ref or "").strip().strip("\"'`").replace("\\", "/")
     while ref.startswith("./"):
         ref = ref[2:]
-    if not ref or ref.endswith(("/snippet.py", "/snippet.ps1")) or ref in ("snippet.py", "snippet.ps1"):
+    if not ref or ref.endswith(("/snippet.py", "/snippet.ps1")) or ref in ("snippet.py", "snippet.ps1") or _is_secret_file(Path(ref).name):
         return None
     if "/site-packages/" in ref.lower() or "\\site-packages\\" in raw_ref.lower():
         return None
@@ -2445,7 +2487,7 @@ def extract_traceback_context(output: str, repo_dir: Path, radius: int = 12, max
         merged = _merge_ranges([(max(1, a), min(n, b)) for a, b in ranges_by_path[p] if a <= n])
         rel = p.relative_to(repo_root).as_posix()
         for a, b in merged:
-            body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(a, b + 1))
+            body = redact_secrets("\n".join(f"{i}: {lines[i - 1]}" for i in range(a, b + 1)))
             chunk = f"### {rel} L{a}-{b}\n{body}"
             if total + len(chunk) > max_chars:
                 break

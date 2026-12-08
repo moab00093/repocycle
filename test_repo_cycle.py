@@ -589,5 +589,36 @@ class Enhancements(unittest.TestCase):
             r.CFG["auto_run_inspects"] = orig_flag
             r.CFG["source_title_hints"] = orig_hints
 
+    def test_secret_files_skipped_and_values_redacted(self):
+        (self.repo / "secrets.json").write_text('{"api_key": "sk-1234567890abcdef123456"}', encoding="utf-8")
+        (self.repo / "credentials.yaml").write_text("password: mySecretPassword99\n", encoding="utf-8")
+        (self.repo / ".env.local").write_text("API_KEY=AIzaSyDummySecretValue1234567890\n", encoding="utf-8")
+        (self.repo / "server.pem").write_text("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+        (self.repo / "id_rsa").write_text("ssh-rsa AAAA", encoding="utf-8")
+        (self.repo / "app_cfg.json").write_text(
+            '{\n  "mode": "fast",\n  "api_key": "super_secret_value_123",\n  "password": "hunter2_password"\n}\n',
+            encoding="utf-8",
+        )
+        (self.repo / "code.py").write_text(
+            "def parse(info):\n    token = info.strip()\n    return token\n",
+            encoding="utf-8",
+        )
+
+        repo_map, ctx, _ = r.build_ctx_map_and_dump(
+            self.repo,
+            keywords=["api_key", "password", "token"],
+            targets=[{"file": "secrets.json", "symbol": "", "start": 0, "end": 0, "reason": "explicit"}],
+        )
+        for hidden in ("secrets.json", "credentials.yaml", ".env.local", "server.pem", "id_rsa"):
+            self.assertNotIn(hidden, repo_map)
+        self.assertNotIn("sk-1234567890abcdef123456", ctx)
+        self.assertNotIn("mySecretPassword99", ctx)
+        self.assertNotIn("AIzaSyDummySecretValue", ctx)
+        self.assertNotIn("super_secret_value_123", ctx)
+        self.assertNotIn("hunter2_password", ctx)
+        self.assertIn("[REDACTED]", ctx)
+        # Normal Python expressions must not be redacted
+        self.assertIn("token = info.strip()", ctx)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
