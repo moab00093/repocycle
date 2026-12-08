@@ -80,6 +80,7 @@ DEFAULT_CONFIG: dict = {
     "confirm_dangerous": True,       # ask before running snippets that match DANGER_PATTERNS
     "stop_lm_studio_on_exit": True,  # Stop button / closing the window unloads the model and stops LM Studio
     "allow_dirty_tree": False,       # override clean-tree rule in Scout prompts & patch warnings
+    "test_cmd": "",                  # "" = auto-detect (tests/run_all.py, pytest, cargo test, npm test)
 }
 
 CFG: dict = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -2181,17 +2182,168 @@ def kill_tree(proc: subprocess.Popen) -> None:
         logger.exception("Failed killing PID %s", getattr(proc, "pid", "?"))
 
 
-def run_snippet(code: str, runner: str, repo_dir: Path, timeout: float, on_proc=None) -> tuple[int, str, float]:
-    """Run code verbatim in repo_dir. Script files live in a temp dir, never inside the repo."""
+_TB_PY_RE = re.compile(r'File\s+"([^"\r\n]+)",\s+line\s+(\d+)')
+_TB_PS_RE = re.compile(r'(?m)^At\s+([^\r\n:]+):(\d+)\s+char:\d+')
+_TB_GENERIC_RE = re.compile(
+    r'(?:https?://[^/\s:]+(?::\d+)?/)?([A-Za-z0-9_./\\-]+\.(?:py|js|mjs|ts|tsx|jsx|rs|html|css|json)):(\d+)(?::\d+)?'
+)
+
+
+def _resolve_repo_crash_file(raw_ref: str, repo_dir: Path, suffix_cache: dict[str, Path | None]) -> Path | None:
+    ref = str(raw_ref or "").strip().strip("\"'`").replace("\\", "/")
+    while ref.startswith("./"):
+        ref = ref[2:]
+    if not ref or ref.endswith(("/snippet.py", "/snippet.ps1")) or ref in ("snippet.py", "snippet.ps1"):
+        return None
+    if "/site-packages/" in ref.lower() or "\\site-packages\\" in raw_ref.lower():
+        return None
+    repo_root = repo_dir.resolve()
+
+    cand = Path(ref)
+    if cand.is_absolute():
+        try:
+            res = cand.resolve()
+            if res.is_file() and res.is_relative_to(repo_root):
+                return res
+        except OSError:
+            return None
+        return None
+
+    direct = repo_root / ref
+    try:
+        res = direct.resolve()
+        if res.is_file() and res.is_relative_to(repo_root):
+            return res
+    except OSError:
+        pass
+
+    # Browser stack traces often strip leading folders (e.g. http://host/js/viewport3d.js -> frontend/js/viewport3d.js)
+    key = ref.lower()
+    if key in suffix_cache:
+        return suffix_cache[key]
+    matches: list[Path] = []
+    for rdir, dirs, files in os.walk(repo_root):
+        dirs[:] = [d for d in dirs if d not in CTX_SKIP and not d.startswith(".")]
+        for f in files:
+            p = Path(rdir) / f
+            rel_s = p.relative_to(repo_root).as_posix().lower()
+            if rel_s == key or rel_s.endswith("/" + key) or f.lower() == key:
+                matches.append(p)
+                if len(matches) > 2:
+                    break
+        if len(matches) > 2:
+            break
+    found = matches[0] if len(matches) == 1 else None
+    suffix_cache[key] = found
+    return found
+
+
+def extract_traceback_context(output: str, repo_dir: Path, radius: int = 12, max_chars: int = 6000) -> str:
+    """Extract numbered source lines around crash/error locations inside repo_dir."""
+    if not output or not repo_dir.is_dir():
+        return ""
+    hits: list[tuple[str, int]] = []
+    for rx in (_TB_PY_RE, _TB_PS_RE, _TB_GENERIC_RE):
+        for m in rx.finditer(output):
+            try:
+                ln = int(m.group(2))
+            except (TypeError, ValueError):
+                continue
+            if ln > 0:
+                hits.append((m.group(1), ln))
+    if not hits:
+        return ""
+
+    suffix_cache: dict[str, Path | None] = {}
+    ranges_by_path: dict[Path, list[tuple[int, int]]] = {}
+    seen_order: list[Path] = []
+    for raw_ref, ln in hits:
+        p = _resolve_repo_crash_file(raw_ref, repo_dir, suffix_cache)
+        if p is None:
+            continue
+        if p not in ranges_by_path:
+            if len(seen_order) >= 4:
+                continue
+            seen_order.append(p)
+            ranges_by_path[p] = []
+        ranges_by_path[p].append((max(1, ln - radius), ln + radius))
+
+    if not seen_order:
+        return ""
+
+    repo_root = repo_dir.resolve()
+    blocks: list[str] = []
+    total = 0
+    for p in seen_order:
+        try:
+            if p.stat().st_size > CTX_MAXF:
+                continue
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        n = len(lines)
+        merged = _merge_ranges([(max(1, a), min(n, b)) for a, b in ranges_by_path[p] if a <= n])
+        rel = p.relative_to(repo_root).as_posix()
+        for a, b in merged:
+            body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(a, b + 1))
+            chunk = f"### {rel} L{a}-{b}\n{body}"
+            if total + len(chunk) > max_chars:
+                break
+            total += len(chunk)
+            blocks.append(chunk)
+    return "\n\n".join(blocks)
+
+
+def detect_test_command(repo_dir: Path) -> tuple[str, str, str] | None:
+    """Return (code, runner, label) for repo tests, or None if nothing is detected."""
+    configured = str(CFG.get("test_cmd") or "").strip()
+    if configured:
+        return configured, "powershell", configured
+    if not repo_dir.is_dir():
+        return None
+    if (repo_dir / "tests" / "run_all.py").is_file():
+        return (
+            "import runpy, sys\nsys.argv = ['tests/run_all.py']\nrunpy.run_path('tests/run_all.py', run_name='__main__')",
+            "python",
+            "tests/run_all.py",
+        )
+    if (repo_dir / "test_repo_cycle.py").is_file():
+        return (
+            "import runpy, sys\nsys.argv = ['test_repo_cycle.py']\nrunpy.run_path('test_repo_cycle.py', run_name='__main__')",
+            "python",
+            "test_repo_cycle.py",
+        )
+    if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file() or (repo_dir / "tests").is_dir():
+        return (
+            "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-m', 'pytest']))",
+            "python",
+            "pytest",
+        )
+    if (repo_dir / "Cargo.toml").is_file():
+        return "cargo test", "powershell", "cargo test"
+    if (repo_dir / "package.json").is_file():
+        return "npm test", "powershell", "npm test"
+    return None
+
+
+def run_snippet(
+    code: str,
+    runner: str,
+    repo_dir: Path,
+    timeout: float,
+    on_proc=None,
+    on_output=None,
+) -> tuple[int, str, float]:
+    """Run code verbatim in repo_dir with live stdout/stderr streaming. Script files live in a temp dir."""
     start = time.time()
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
     tmpdir = tempfile.mkdtemp(prefix="repocycle_")
     try:
         if runner == "python":
             script = Path(tmpdir) / "snippet.py"
             script.write_text(code, encoding="utf-8", newline="")
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_dir), env.get("PYTHONPATH", "")) if p)
-            cmd = [resolve_python(), str(script)]
+            cmd = [resolve_python(), "-u", str(script)]
         else:
             script = Path(tmpdir) / "snippet.ps1"
             header = "" if _needs_bare_start(code) else \
@@ -2202,21 +2354,52 @@ def run_snippet(code: str, runner: str, repo_dir: Path, timeout: float, on_proc=
         proc = subprocess.Popen(
             cmd, cwd=repo_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-            creationflags=CREATE_NO_WINDOW,
+            bufsize=1, creationflags=CREATE_NO_WINDOW,
         )
         if on_proc:
             on_proc(proc)
+
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+
+        def _pump(pipe, bucket: list[str], is_err: bool):
+            try:
+                for line in iter(pipe.readline, ""):
+                    bucket.append(line)
+                    if on_output:
+                        try:
+                            on_output(("[stderr] " + line) if is_err else line)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, False), daemon=True)
+        t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, True), daemon=True)
+        t_out.start()
+        t_err.start()
+
         timed_out = False
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             kill_tree(proc)
             try:
-                stdout, stderr = proc.communicate(timeout=10)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                stdout, stderr = "", ""
-        out = (stdout or "") + ("\n[stderr]\n" + stderr if stderr else "")
+                pass
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+
+        stdout = "".join(stdout_chunks)
+        stderr = "".join(stderr_chunks)
+        out = stdout + ("\n[stderr]\n" + stderr if stderr else "")
         if timed_out:
             out += f"\n[timed out after {timeout:g}s - process tree killed]"
         rc = proc.returncode if proc.returncode is not None else -1
@@ -2253,11 +2436,18 @@ def compose_reply(kind: str, rc: int, out: str, start_ts: float, cap: int) -> tu
             parts.append("--- git diff --stat ---\n" + stat[1].strip())
         if parts:
             extra = "\n\n" + "\n\n".join(parts)
-    note = "output copied"
+
+    crash_note = ""
+    if rc != 0 and out:
+        crash_ctx = extract_traceback_context(out, REPO_DIR)
+        if crash_ctx:
+            extra += "\n\n--- crash site context ---\n" + crash_ctx
+            crash_note = " + crash lines"
+
+    note = f"output copied{crash_note}"
     if kind in ("inspect", "repo_map") and rc == 0:
         note = f"{'inspect_ctx.txt' if kind == 'inspect' else 'repo_structure.txt'} not updated; output copied"
     return f"Exit code: {rc}\n{clip_output(out, cap)}{extra}".strip(), note
-
 
 def find_lms() -> str | None:
     found = shutil.which("lms")
@@ -2303,13 +2493,16 @@ _YARU = {
     "red": "#C7162B",
     "red_hover": "#A61123",
     "blue": "#1D6FD1",
+    "blue_hover": "#155AB0",
     "amber": "#D97706",
     "sec_btn": "#ECEAE6",
     "sec_hover": "#DFDCD6",
     "disabled_bg": "#D9D6D2",
     "disabled_fg": "#8A8480",
     "term_bg": "#221D21",
+    "term_bar": "#2D262B",
     "term_fg": "#F2F0EC",
+    "term_muted": "#B5AEB2",
 }
 
 
@@ -2317,8 +2510,8 @@ class RepoCycleApp:
     def __init__(self, root: "tk.Tk"):
         self.root = root
         self.root.title(f"Repo Cycle - {CFG['model']}")
-        self.root.geometry("920x610")
-        self.root.minsize(720, 220)
+        self.root.geometry("950x645")
+        self.root.minsize(740, 260)
         self.root.configure(bg=_YARU["bg"])
         self.root.report_callback_exception = self._tk_excepthook
         self.root.protocol("WM_DELETE_WINDOW", self.stop_all)
@@ -2333,6 +2526,14 @@ class RepoCycleApp:
         self.active_proc: subprocess.Popen | None = None
         self._proc_lock = threading.Lock()
         self.run_id = 0
+
+        self._stream_lock = threading.Lock()
+        self._stream_chunks: list[str] = []
+        self._streaming_active = False
+
+        self.history: list[dict] = []
+        self.history_idx: int = -1
+        self._git_checking = False
 
         self.last_seq = get_clip_seq()
         self.own_seqs: deque[int] = deque(maxlen=16)
@@ -2351,6 +2552,12 @@ class RepoCycleApp:
             bg=_YARU["header"], fg="#FFFFFF", font=("Segoe UI", 10, "bold"), anchor="w",
         )
         self.status.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.git_pill = tk.Label(
+            header, text="Git: …", bg=_YARU["header_btn"], fg="#D8D4D6",
+            font=("Segoe UI", 8, "bold"), padx=9, pady=3,
+        )
+        self.git_pill.pack(side="left", padx=(0, 8))
 
         self.stop_btn = self._mk_btn(
             header, "Stop", self.stop_all,
@@ -2405,7 +2612,6 @@ class RepoCycleApp:
             bg=_YARU["surface"], fg=_YARU["muted"], font=("Segoe UI", 8),
         ).pack(side="right")
 
-        # Taller multi-line Task input with Ubuntu Orange focus ring
         self.task_border = tk.Frame(card, bg="#C8C3BE", padx=1, pady=1)
         self.task_border.pack(fill="x", pady=(0, 10))
         self.task_entry = tk.Text(
@@ -2426,16 +2632,22 @@ class RepoCycleApp:
 
         self.load_btn = self._mk_btn(
             actions, "1. Load Clipboard", self.load_clipboard,
-            bg=_YARU["sec_btn"], hover_bg=_YARU["sec_hover"], fg=_YARU["text"], padx=12, pady=5,
+            bg=_YARU["sec_btn"], hover_bg=_YARU["sec_hover"], fg=_YARU["text"], padx=11, pady=5,
         )
         self.load_btn.pack(side="left")
 
         self.run_btn = self._mk_btn(
             actions, "2. Run in Repo (Ctrl+Enter)", self.execute,
-            bg=_YARU["green"], hover_bg=_YARU["green_hover"], fg="#FFFFFF", bold=True, padx=14, pady=5,
+            bg=_YARU["green"], hover_bg=_YARU["green_hover"], fg="#FFFFFF", bold=True, padx=13, pady=5,
         )
-        self.run_btn.pack(side="left", padx=(8, 10))
+        self.run_btn.pack(side="left", padx=(8, 8))
         self._set_run_enabled(False)
+
+        self.test_btn = self._mk_btn(
+            actions, "Run Tests", self.run_tests,
+            bg=_YARU["blue"], hover_bg=_YARU["blue_hover"], fg="#FFFFFF", bold=True, padx=11, pady=5,
+        )
+        self.test_btn.pack(side="left", padx=(0, 10))
 
         self.allow_dirty_var = tk.BooleanVar(value=bool(CFG.get("allow_dirty_tree", False)))
         tk.Checkbutton(
@@ -2463,15 +2675,40 @@ class RepoCycleApp:
         self.info = tk.Label(
             status_inner, justify="left", anchor="w", bg=_YARU["surface"],
             fg=_YARU["text"] if ok else _YARU["red"], font=("Segoe UI", 9), padx=10, pady=6,
-            text=("Ready. Type a task above to Scout & Copy, or copy a snippet in chat." if ok
+            text=("Ready. Type a task above to Scout & Copy, or copy a snippet in AI Studio." if ok
                   else f"WARNING: repo_dir not found in config.json: {REPO_DIR}"),
         )
         self.info.pack(side="left", fill="x", expand=True)
         self.info.bind("<Configure>", lambda e: self.info.config(wraplength=max(240, e.width - 20)))
 
-        # --- Dark Ubuntu Terminal Console Card ---
+        # --- Dark Ubuntu Terminal Console + History Bar ---
         self.box_frame = tk.Frame(body, bg="#191518", padx=1, pady=1)
         self.box_frame.pack(fill="both", expand=True)
+
+        hist_bar = tk.Frame(self.box_frame, bg=_YARU["term_bar"], padx=8, pady=4)
+        hist_bar.pack(fill="x")
+        self.hist_prev_btn = self._mk_btn(
+            hist_bar, "◀", lambda: self._step_history(-1),
+            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F2F0EC", padx=7, pady=1,
+        )
+        self.hist_prev_btn.pack(side="left")
+        self.hist_next_btn = self._mk_btn(
+            hist_bar, "▶", lambda: self._step_history(1),
+            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F2F0EC", padx=7, pady=1,
+        )
+        self.hist_next_btn.pack(side="left", padx=(4, 8))
+        self.hist_lbl = tk.Label(
+            hist_bar, text="History: empty", bg=_YARU["term_bar"], fg=_YARU["term_muted"],
+            font=("Segoe UI", 8), anchor="w",
+        )
+        self.hist_lbl.pack(side="left", fill="x", expand=True)
+        self.copy_shown_btn = self._mk_btn(
+            hist_bar, "Copy Shown", self._copy_history_item,
+            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F2F0EC", padx=9, pady=1,
+        )
+        self.copy_shown_btn.pack(side="right")
+        self._update_history_bar()
+
         self.box = scrolledtext.ScrolledText(
             self.box_frame, wrap="word", font=("Consolas", 9), state="disabled",
             bg=_YARU["term_bg"], fg=_YARU["term_fg"], insertbackground=_YARU["orange"],
@@ -2510,12 +2747,13 @@ class RepoCycleApp:
             bg=_YARU["sec_btn"], hover_bg=_YARU["sec_hover"], fg=_YARU["text"], padx=8, pady=4,
         ).pack(side="right")
 
-        # Enter inside the (read-only) console must NOT run code; Ctrl+Enter does.
         self.root.bind("<Control-Return>", self._on_run_key)
         self.run_btn.bind("<Return>", self._on_run_key)
         self.root.after(POLL_MS, self._poll_clipboard)
         self.root.after(60, self._poll_queue)
-        if not ok:  # first run / moved folder: ask right away instead of showing a dead window
+        self.root.after(250, self._refresh_git_pill_async)
+        self.root.after(5000, self._schedule_git_poll)
+        if not ok:
             self.root.after(400, self.browse_repo)
         logger.info("RepoCycleApp started (repo=%s, model=%s)", REPO_DIR, CFG["model"])
 
@@ -2549,6 +2787,13 @@ class RepoCycleApp:
         else:
             btn.config(state="disabled", bg=_YARU["disabled_bg"])
 
+    def _set_busy_controls(self, busy: bool):
+        self.busy = busy
+        self._set_btn_enabled(self.load_btn, not busy)
+        self._set_btn_enabled(self.scout_btn, not busy)
+        self._set_btn_enabled(self.test_btn, not busy)
+        self._set_btn_enabled(self.browse_btn, not busy)
+
     def _set_info(self, text: str, fg: str | None = None):
         color = fg or _YARU["text"]
         accent = _YARU["green"] if color in ("#1b5e20", _YARU["green"]) else (
@@ -2563,7 +2808,7 @@ class RepoCycleApp:
 
     def _tk_excepthook(self, exc, val, tb):
         logger.error("Tkinter callback exception", exc_info=(exc, val, tb))
-        self.busy = False
+        self._set_busy_controls(False)
         try:
             self._set_info(f"UI Error: {val} (see repo_cycle.log)", _YARU["red"])
         except Exception:
@@ -2575,6 +2820,106 @@ class RepoCycleApp:
         self.box.insert("1.0", text)
         self.box.config(state="disabled")
 
+    def _append_box(self, text: str):
+        self.box.config(state="normal")
+        self.box.insert("end", text)
+        self.box.see("end")
+        self.box.config(state="disabled")
+
+    # ---- git status pill ----
+    def _schedule_git_poll(self):
+        if not self.stopping:
+            if not self.busy:
+                self._refresh_git_pill_async()
+            self.root.after(5000, self._schedule_git_poll)
+
+    def _refresh_git_pill_async(self):
+        if self.stopping or self._git_checking:
+            return
+        if not REPO_DIR.is_dir():
+            self.git_pill.config(text="Repo missing", bg=_YARU["red"], fg="#FFFFFF")
+            return
+        self._git_checking = True
+
+        def worker():
+            try:
+                status = git_status_lines()
+                self.ui_queue.put(("git_pill", status))
+            except Exception:
+                self.ui_queue.put(("git_pill", None))
+
+        threading.Thread(target=worker, name="GitPoll", daemon=True).start()
+
+    def _apply_git_pill(self, status):
+        self._git_checking = False
+        if self.stopping:
+            return
+        if status is None:
+            self.git_pill.config(text="No git", bg=_YARU["header_btn"], fg="#B5AEB2")
+        elif not status:
+            self.git_pill.config(text="Git: Clean", bg="#1D4D27", fg="#A7F3D0")
+        else:
+            n = len(status)
+            self.git_pill.config(text=f"Git: {n} changed", bg="#7C4A03", fg="#FDE68A")
+
+    # ---- history ----
+    def _push_history(self, label: str, display: str, clip_text: str,
+                      plan: dict | None = None, blocks: list[dict] | None = None, warnings: list[str] | None = None):
+        self.history.append({
+            "label": label,
+            "display": display,
+            "clip_text": clip_text,
+            "plan": plan,
+            "blocks": blocks,
+            "warnings": warnings or [],
+        })
+        if len(self.history) > 12:
+            self.history.pop(0)
+        self.history_idx = len(self.history) - 1
+        self._update_history_bar()
+
+    def _update_history_bar(self):
+        n = len(self.history)
+        if n == 0 or self.history_idx < 0:
+            self.hist_lbl.config(text="History: empty")
+            self._set_btn_enabled(self.hist_prev_btn, False)
+            self._set_btn_enabled(self.hist_next_btn, False)
+            self._set_btn_enabled(self.copy_shown_btn, False)
+            return
+        cur = self.history[self.history_idx]
+        self.hist_lbl.config(text=f"History [{self.history_idx + 1}/{n}] · {cur['label']}")
+        self._set_btn_enabled(self.hist_prev_btn, self.history_idx > 0)
+        self._set_btn_enabled(self.hist_next_btn, self.history_idx < n - 1)
+        self._set_btn_enabled(self.copy_shown_btn, bool(cur.get("clip_text")))
+
+    def _step_history(self, delta: int):
+        if self.busy or self.stopping or not self.history:
+            return
+        new_idx = min(max(0, self.history_idx + delta), len(self.history) - 1)
+        if new_idx == self.history_idx:
+            return
+        self.history_idx = new_idx
+        cur = self.history[new_idx]
+        self._set_box(cur["display"])
+        if cur["plan"] is not None and cur["blocks"] is not None:
+            self.plan = cur["plan"]
+            self.blocks = cur["blocks"]
+            self.warnings = cur["warnings"]
+            self._set_run_enabled(True)
+        else:
+            self._set_run_enabled(False)
+        self._update_history_bar()
+        self._set_info(f"Viewing {cur['label']} (use Copy Shown or Run)", _YARU["muted"])
+
+    def _copy_history_item(self):
+        if self.stopping or not self.history or self.history_idx < 0:
+            return
+        cur = self.history[self.history_idx]
+        txt = cur.get("clip_text") or ""
+        if txt:
+            self.set_clipboard(txt)
+            self._set_info(f"Copied to clipboard: {cur['label']}", _YARU["green"])
+
     def browse_repo(self):
         if self.busy or self.stopping:
             return
@@ -2582,7 +2927,7 @@ class RepoCycleApp:
         start = REPO_DIR if REPO_DIR.is_dir() else Path.home()
         chosen = filedialog.askdirectory(parent=self.root, initialdir=str(start), mustexist=True,
                                          title="Select the repo folder to run snippets in")
-        if not chosen:  # cancelled
+        if not chosen:
             return
         try:
             repo = set_repo_dir(chosen)
@@ -2590,8 +2935,10 @@ class RepoCycleApp:
             logger.exception("set_repo_dir failed")
             messagebox.showerror("Repo", f"Could not use that folder:\n{e}", parent=self.root)
             return
-        # Anything analysed for the previous repo must not run in the new one.
         self.plan, self.warnings, self.blocks = None, [], []
+        self.history.clear()
+        self.history_idx = -1
+        self._update_history_bar()
         self._set_run_enabled(False)
         self.hide_toast()
         self._set_box("")
@@ -2601,6 +2948,7 @@ class RepoCycleApp:
             f"Repo set to {repo}" + ("" if is_git else "  (no .git folder here - patch diffs will be unavailable)"),
             _YARU["green"] if is_git else _YARU["amber"],
         )
+        self._refresh_git_pill_async()
 
     def open_log(self):
         try:
@@ -2612,15 +2960,15 @@ class RepoCycleApp:
 
     def toggle_console(self):
         self.console_visible = not self.console_visible
-        w = self.root.winfo_width() or 920
+        w = self.root.winfo_width() or 950
         if self.console_visible:
             self.box_frame.pack(fill="both", expand=True)
             self.console_btn.config(text="Console ▲")
-            self.root.geometry(f"{w}x610")
+            self.root.geometry(f"{w}x645")
         else:
             self.box_frame.pack_forget()
             self.console_btn.config(text="Console ▼")
-            self.root.geometry(f"{w}x235")
+            self.root.geometry(f"{w}x255")
 
     def bring_window_front(self):
         if not self.console_visible:
@@ -2696,7 +3044,7 @@ class RepoCycleApp:
         try:
             self._check_clipboard()
         except Exception:
-            logger.exception("clipboard poll failed")  # never let one bad copy kill the watcher
+            logger.exception("clipboard poll failed")
         finally:
             self.root.after(POLL_MS, self._poll_clipboard)
 
@@ -2707,22 +3055,22 @@ class RepoCycleApp:
         if seq == -1 or seq == self.last_seq:
             self._pending_seq = None
             return
-        if seq in self.own_seqs:  # our own reply: never re-analyze it
+        if seq in self.own_seqs:
             self.last_seq = seq
             return
         if not self.watch_var.get():
             self.last_seq = seq
             return
-        if self.busy:  # leave last_seq untouched: the copy is picked up once idle
+        if self.busy:
             return
-        if self._pending_seq != seq:  # debounce: apps often bump the counter several times per copy
+        if self._pending_seq != seq:
             self._pending_seq = seq
             return
         self._pending_seq = None
 
         title = foreground_title()
         raw = get_clip_text()
-        if raw is None:  # clipboard locked by another process
+        if raw is None:
             self._clip_retries += 1
             if self._clip_retries >= 8:
                 logger.info("Clipboard unavailable after retries (seq=%s)", seq)
@@ -2731,7 +3079,7 @@ class RepoCycleApp:
         self._clip_retries = 0
         self.last_seq = seq
         if not raw.strip():
-            return  # image/files/whitespace: nothing to do
+            return
 
         known = self._is_known_source(title)
         blocks = extract_blocks(raw)
@@ -2739,7 +3087,6 @@ class RepoCycleApp:
             logger.info("Detected snippet copy (%d chars, known_source=%s)", len(raw), known)
             self.analyze_text(raw, blocks, from_watcher=True)
         else:
-            # Never log or display clipboard content: it may be a password.
             logger.info("Ignored non-code clipboard (%d chars)", len(raw))
             self._set_info(f"Clipboard changed (ignored non-code, {len(raw)} chars)", _YARU["muted"])
 
@@ -2754,9 +3101,19 @@ class RepoCycleApp:
         self.analyze_text(raw, extract_blocks(raw), from_watcher=False)
 
     # ---- queue ----
+    def _flush_stream_chunks(self):
+        with self._stream_lock:
+            if not self._stream_chunks:
+                return
+            chunk = "".join(self._stream_chunks)
+            self._stream_chunks.clear()
+        if self._streaming_active and not self.stopping:
+            self._append_box(chunk)
+
     def _poll_queue(self):
         quit_now = False
         try:
+            self._flush_stream_chunks()
             while True:
                 try:
                     kind, payload = self.ui_queue.get_nowait()
@@ -2772,6 +3129,8 @@ class RepoCycleApp:
                         self._apply_execution(payload)
                     elif kind == "triage":
                         self._apply_triage(payload)
+                    elif kind == "git_pill":
+                        self._apply_git_pill(payload)
                     elif kind == "scout_stage":
                         if not self.stopping:
                             self._set_info(str(payload), _YARU["blue"])
@@ -2779,8 +3138,8 @@ class RepoCycleApp:
                         self._apply_scout(payload)
                 except Exception:
                     logger.exception("UI handler failed (%s)", kind)
-                    self.busy = False
-                    self._set_btn_enabled(self.scout_btn, True)
+                    self._streaming_active = False
+                    self._set_busy_controls(False)
                     self._set_info("Internal error (see repo_cycle.log)", _YARU["red"])
         finally:
             if quit_now:
@@ -2801,9 +3160,8 @@ class RepoCycleApp:
             messagebox.showinfo("Scout & Copy", "Type a short task description first.", parent=self.root)
             self.task_entry.focus_set()
             return
-        self.busy = True
+        self._set_busy_controls(True)
         self._set_run_enabled(False)
-        self._set_btn_enabled(self.scout_btn, False)
         self.hide_toast()
         allow_dirty = bool(self.allow_dirty_var.get())
         self._set_info(f"Starting Scout with {CFG['model']}...", _YARU["blue"])
@@ -2823,19 +3181,18 @@ class RepoCycleApp:
                     res["model_used"], len(res["goals"]), len(res["targets"]),
                     res["n_blocks"], len(prompt), elapsed,
                 )
-                self.ui_queue.put(("scout_done", (True, prompt, res, elapsed)))
+                self.ui_queue.put(("scout_done", (True, prompt, res, elapsed, task)))
             except Exception as e:
                 logger.exception("Scout failed")
-                self.ui_queue.put(("scout_done", (False, str(e), {}, 0.0)))
+                self.ui_queue.put(("scout_done", (False, str(e), {}, 0.0, task)))
 
         threading.Thread(target=worker, name="ScoutWorker", daemon=True).start()
 
     def _apply_scout(self, payload):
         if self.stopping:
             return
-        ok, data, res, elapsed = payload
-        self.busy = False
-        self._set_btn_enabled(self.scout_btn, True)
+        ok, data, res, elapsed, task = payload
+        self._set_busy_controls(False)
         self.plan, self.warnings, self.blocks = None, [], []
         if not ok:
             self._set_info(f"Scout failed: {data}", _YARU["red"])
@@ -2853,10 +3210,12 @@ class RepoCycleApp:
         header = [f"Scout ({model_used}) | {len(goals)} goals -> {len(targets)} targets: {target_summary}"]
         if reasoning:
             header.append(f"Reasoning: {reasoning}")
-        self._set_box("\n".join(header) + "\n\n" + data)
+        display_txt = "\n".join(header) + "\n\n" + data
+        self._set_box(display_txt)
+        self._push_history(f"Scout: {task[:34]}", display_txt, data)
         self._set_info(
             f"Scouted {len(goals)} goals -> {len(targets)} curated targets / {n_blocks} blocks "
-            f"({len(data):,} chars) in {elapsed:.2f}s. Copied — Ctrl+V into chat!",
+            f"({len(data):,} chars) in {elapsed:.2f}s. Copied — Ctrl+V into AI Studio!",
             _YARU["blue"],
         )
 
@@ -2864,7 +3223,7 @@ class RepoCycleApp:
     def analyze_text(self, raw: str, blocks: list[dict], from_watcher: bool = False):
         if self.busy or self.stopping:
             return
-        self.busy = True
+        self._set_busy_controls(True)
         self.blocks = blocks
         self._set_run_enabled(False)
         self._set_info("Analyzing copied snippet...", _YARU["text"])
@@ -2915,7 +3274,7 @@ class RepoCycleApp:
         if self.stopping:
             return
         plan, code, dangers, notes, model_used, source, elapsed, from_watcher = payload
-        self.busy = False
+        self._set_busy_controls(False)
         self.plan, self.warnings = plan, dangers
         if source == "LLM":
             self.root.title(f"Repo Cycle - {model_used}")
@@ -2925,6 +3284,10 @@ class RepoCycleApp:
         msg = f"[{plan['kind'].upper()}/{plan['runner']}] {plan['summary']} ({source}: {elapsed:.2f}s){flag_txt}"
         self._set_info(msg, _YARU["red"] if is_warn else _YARU["green"])
         self._set_box(code)
+        self._push_history(
+            f"[{plan['kind'].upper()}] {plan['summary'][:32]}",
+            code, code, plan=plan, blocks=list(self.blocks), warnings=list(dangers),
+        )
         self._set_run_enabled(True)
         if from_watcher:
             lines = code.splitlines()
@@ -2936,12 +3299,52 @@ class RepoCycleApp:
                 show_run=True,
             )
 
-    # ---- execution ----
+    # ---- execution (with live streaming) ----
     def _set_active_proc(self, proc):
         with self._proc_lock:
             self.active_proc = proc
-            if proc is not None and self.stopping:  # Stop pressed between Popen and here
+            if proc is not None and self.stopping:
                 kill_tree(proc)
+
+    def _launch_execution(self, code: str, runner: str, kind: str, label: str):
+        self._set_busy_controls(True)
+        self._set_run_enabled(False)
+        self.run_id += 1
+        run_id = self.run_id
+        with self._stream_lock:
+            self._stream_chunks.clear()
+        self._streaming_active = True
+        self._set_box(f"$ Running {label} ({runner}) in {REPO_DIR.name}...\n\n")
+        self._set_info(f"Running {label} in {REPO_DIR.name}...", _YARU["text"])
+        if self.toast.state() == "normal":
+            self.show_toast(f"Running {label}...", color=_YARU["text"], border="#757575", show_run=False)
+
+        def on_stream(chunk: str):
+            with self._stream_lock:
+                self._stream_chunks.append(chunk)
+
+        def worker():
+            t0 = time.perf_counter()
+            try:
+                rc, out, start_ts = run_snippet(
+                    code, runner, REPO_DIR, float(CFG.get("exec_timeout_sec", 600)),
+                    self._set_active_proc, on_output=on_stream,
+                )
+                if self.stopping:
+                    return
+                reply, note = compose_reply(kind, rc, out, start_ts, int(CFG.get("max_output_chars", 60000)))
+                elapsed = time.perf_counter() - t0
+                logger.info("Executed kind=%s rc=%s in %.2fs (%s)", kind, rc, elapsed, note)
+                self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id, label)))
+                if rc != 0 and out and not self.stopping:
+                    triage = triage_failure(out)
+                    if triage:
+                        self.ui_queue.put(("triage", (run_id, triage)))
+            except Exception as e:
+                logger.exception("Execution crashed")
+                self.ui_queue.put(("exec_done", (-1, f"Runner crash: {e}\nSee {LOG_PATH}", f"Runner error: {e}", run_id, label)))
+
+        threading.Thread(target=worker, name="ExecWorker", daemon=True).start()
 
     def execute(self):
         if not self.plan or self.busy or self.stopping:
@@ -2958,49 +3361,46 @@ class RepoCycleApp:
                 parent=self.root,
             ):
                 return
-        self.busy = True
-        self._set_run_enabled(False)
-        self.run_id += 1
-        run_id, plan = self.run_id, self.plan
+        plan = self.plan
         code = self.blocks[plan["block_index"]]["code"]
-        self._set_info(f"Running {plan['kind']} in {REPO_DIR.name}...", _YARU["text"])
-        if self.toast.state() == "normal":
-            self.show_toast(f"Running {plan['kind']}...", color=_YARU["text"], border="#757575", show_run=False)
+        self._launch_execution(code, plan["runner"], plan["kind"], plan["kind"])
 
-        def worker():
-            t0 = time.perf_counter()
-            try:
-                rc, out, start_ts = run_snippet(code, plan["runner"], REPO_DIR,
-                                                float(CFG.get("exec_timeout_sec", 600)), self._set_active_proc)
-                if self.stopping:
-                    return
-                reply, note = compose_reply(plan["kind"], rc, out, start_ts, int(CFG.get("max_output_chars", 60000)))
-                elapsed = time.perf_counter() - t0
-                logger.info("Executed kind=%s rc=%s in %.2fs (%s)", plan["kind"], rc, elapsed, note)
-                self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id)))
-                if rc != 0 and out and not self.stopping:  # triage AFTER the reply is already on the clipboard
-                    triage = triage_failure(out)
-                    if triage:
-                        self.ui_queue.put(("triage", (run_id, triage)))
-            except Exception as e:
-                logger.exception("Execution crashed")
-                self.ui_queue.put(("exec_done", (-1, f"Runner crash: {e}\nSee {LOG_PATH}", f"Runner error: {e}", run_id)))
-
-        threading.Thread(target=worker, name="ExecWorker", daemon=True).start()
+    def run_tests(self):
+        if self.busy or self.stopping:
+            return
+        if not REPO_DIR.is_dir():
+            messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
+            return
+        detected = detect_test_command(REPO_DIR)
+        if not detected:
+            messagebox.showinfo(
+                "Run Tests",
+                'No test runner auto-detected in this repo.\nSet "test_cmd" in config.json (e.g. "pytest").',
+                parent=self.root,
+            )
+            return
+        code, runner, label = detected
+        self.hide_toast()
+        self._launch_execution(code, runner, "other", f"tests: {label}")
 
     def _apply_execution(self, payload):
         if self.stopping:
             return
-        rc, reply, note, _run_id = payload
-        self.busy = False
-        # A copy made while the snippet was running is about to be overwritten: tell the user.
+        rc, reply, note, _run_id, label = payload
+        self._flush_stream_chunks()
+        self._streaming_active = False
+        self._set_busy_controls(False)
+        if self.plan is not None:
+            self._set_run_enabled(True)
         seq = get_clip_seq()
         if seq != -1 and seq != self.last_seq and seq not in self.own_seqs:
             note += " | ⚠ something you copied during the run was replaced - re-copy it"
         self.set_clipboard(reply)
         self._set_box(reply)
+        self._push_history(f"Reply (exit={rc}): {label[:28]}", reply, reply)
+        self._refresh_git_pill_async()
         if rc == 0:
-            self._set_info(f"Done (exit=0). {note}. Paste into chat.", _YARU["green"])
+            self._set_info(f"Done (exit=0). {note}. Paste into AI Studio.", _YARU["green"])
             if self.toast.state() == "normal":
                 self.show_toast(
                     f"✓ Done (exit=0) - Ready to Ctrl+V\n{note}",
@@ -3017,7 +3417,7 @@ class RepoCycleApp:
     def _apply_triage(self, payload):
         run_id, triage = payload
         if self.stopping or run_id != self.run_id or self.busy:
-            return  # a newer run started; this triage is stale
+            return
         self._set_info(f"{self.info.cget('text')} | Triage: {triage}", _YARU["red"])
 
     # ---- shutdown ----
@@ -3025,11 +3425,11 @@ class RepoCycleApp:
         if self.stopping:
             return
         self.stopping = True
+        self._streaming_active = False
         logger.info("Stop requested by user")
         self.hide_toast()
-        self._set_btn_enabled(self.load_btn, False)
+        self._set_busy_controls(True)
         self._set_run_enabled(False)
-        self._set_btn_enabled(self.scout_btn, False)
         self.stop_btn.config(state="disabled", text="Stopping...", bg=_YARU["disabled_bg"])
         self._set_info("Stopping running tasks & LM Studio...", _YARU["red"])
 

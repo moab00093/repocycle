@@ -453,5 +453,67 @@ class Runner(unittest.TestCase):
         self.assertLess(len(c), 200)
 
 
+class Enhancements(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        r.CFG["python_exe"] = sys.executable
+        r.REPO_DIR = self.repo
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_extract_traceback_context_py_js_and_blocks_traversal(self):
+        fe = self.repo / "frontend" / "js"
+        fe.mkdir(parents=True)
+        (fe / "viewport3d.js").write_text("\n".join(f"// line {i}" for i in range(1, 41)), encoding="utf-8")
+        (self.repo / "worker.py").write_text("\n".join(f"x_{i} = {i}" for i in range(1, 30)), encoding="utf-8")
+
+        tb = (
+            'Traceback (most recent call last):\n'
+            f'  File "{self.repo / "worker.py"}", line 15, in run\n'
+            '  File "/etc/passwd", line 2, in bad\n'
+            'TypeError at http://127.0.0.1:8000/js/viewport3d.js:25:10\n'
+        )
+        ctx = r.extract_traceback_context(tb, self.repo, radius=3)
+        self.assertIn("### worker.py L12-18", ctx)
+        self.assertIn("15: x_15 = 15", ctx)
+        self.assertIn("### frontend/js/viewport3d.js L22-28", ctx)
+        self.assertIn("25: // line 25", ctx)
+        self.assertNotIn("passwd", ctx)
+
+        # compose_reply attaches crash context only when rc != 0
+        reply_ok, _ = r.compose_reply("other", 0, tb, 0.0, 60000)
+        reply_fail, note_fail = r.compose_reply("other", 1, tb, 0.0, 60000)
+        self.assertNotIn("--- crash site context ---", reply_ok)
+        self.assertIn("--- crash site context ---", reply_fail)
+        self.assertIn("crash lines", note_fail)
+
+    def test_detect_test_command(self):
+        orig_cmd = r.CFG.get("test_cmd", "")
+        try:
+            r.CFG["test_cmd"] = ""
+            self.assertIsNone(r.detect_test_command(self.repo))
+            (self.repo / "package.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(r.detect_test_command(self.repo)[2], "npm test")
+            (self.repo / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+            self.assertEqual(r.detect_test_command(self.repo)[2], "cargo test")
+            (self.repo / "tests").mkdir()
+            (self.repo / "tests" / "run_all.py").write_text("print('ok')\n", encoding="utf-8")
+            self.assertEqual(r.detect_test_command(self.repo)[2], "tests/run_all.py")
+            r.CFG["test_cmd"] = "pytest -q"
+            self.assertEqual(r.detect_test_command(self.repo), ("pytest -q", "powershell", "pytest -q"))
+        finally:
+            r.CFG["test_cmd"] = orig_cmd
+
+    def test_run_snippet_streams_live_output(self):
+        chunks = []
+        code = "import sys\nprint('line1', flush=True)\nsys.stderr.write('err1\\n')\n"
+        rc, out, _ = r.run_snippet(code, "python", self.repo, 20, on_output=chunks.append)
+        self.assertEqual(rc, 0)
+        joined = "".join(chunks)
+        self.assertIn("line1", joined)
+        self.assertIn("[stderr] err1", joined)
+        self.assertIn("line1", out)
+        self.assertIn("[stderr]", out)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
