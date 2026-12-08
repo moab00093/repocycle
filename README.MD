@@ -84,4 +84,6 @@ python test_repo_cycle.py
 
 ## License
 
-MIT
+[MIT](LICENSE) © 2026 Prophet
+
+Contributions are welcome — feel free to open an issue or pull request.
