@@ -1,0 +1,457 @@
+"""Run with:  python test_repo_cycle.py   (no pytest or tkinter needed)."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import repo_cycle as r
+
+
+def snip(text, known=False):
+    return r.looks_like_snippet(text, r.extract_blocks(text), known)
+
+
+class Scout(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        (self.repo / "app.py").write_text(
+            "def alpha():\n"
+            "    return 1\n\n"
+            "class Worker:\n"
+            "    def run_task(self):\n"
+            "        return alpha()\n",
+            encoding="utf-8",
+        )
+        (self.repo / "settings.json").write_text('{"mode": "fast"}\n', encoding="utf-8")
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_targets_fetch_exact_lines_symbols_and_block_traversal(self):
+        targets = [
+            {"file": "app.py", "symbol": "Worker.run_task", "start": 0, "end": 0, "reason": "task runner"},
+            {"file": "settings.json", "symbol": "", "start": 0, "end": 0, "reason": "config"},
+            {"file": "../../etc/passwd", "symbol": "", "start": 1, "end": 5, "reason": "bad path"},
+        ]
+        repo_map, ctx, count = r.build_ctx_map_and_dump(self.repo, keywords=["alpha"], targets=targets)
+        self.assertIn("app.py", repo_map)
+        self.assertGreaterEqual(count, 2)
+        self.assertIn("===== NECESSARY CODE LIST =====", ctx)
+        self.assertIn("6:         return alpha()", ctx)
+        self.assertIn('1: {"mode": "fast"}', ctx)
+        self.assertIn("[not found] ../../etc/passwd", ctx)
+        self.assertTrue((self.repo / "inspect_ctx.txt").is_file())
+        # Target line 6 should not be emitted a second time by the keyword pass.
+        self.assertEqual(ctx.count("6:         return alpha()"), 1)
+
+    def test_js_css_html_symbol_indexing(self):
+        fe = self.repo / "frontend" / "js"
+        fe.mkdir(parents=True)
+        (fe / "viewport3d.js").write_text(
+            "// === WALL INTERSECTIONS ===\n"
+            "export function snapWallIntersection(w1, w2) {\n"
+            "    const fake = 'function ignored() { }';\n"
+            "    const rx = /\\{foo\\}/;\n"
+            "    if (w1 === w2) {\n"
+            "        return true;\n"
+            "    }\n"
+            "    return false;\n"
+            "}\n\n"
+            "const handleWallDrag = (\n"
+            "    wall,\n"
+            "    pos\n"
+            ") => {\n"
+            "    return `${pos.x}`;\n"
+            "};\n\n"
+            "class Viewport3D {\n"
+            "    onPointerUp(e) {\n"
+            "        return e;\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (fe / "style.css").write_text(".wall-panel {\n  color: red;\n}\n", encoding="utf-8")
+        (fe / "index.html").write_text('<div id="viewport">\n</div>\n', encoding="utf-8")
+
+        repo_map, fidx = r.scan_repo(self.repo)
+        self.assertIn("L1: [WALL INTERSECTIONS]", repo_map)
+        self.assertIn("L2-9: snapWallIntersection", repo_map)
+        self.assertIn("L11-16: handleWallDrag", repo_map)
+        self.assertIn("L19-21: Viewport3D.onPointerUp", repo_map)
+        self.assertIn("L1-3: .wall-panel", repo_map)
+        self.assertIn("L1: <div id=viewport>", repo_map)
+        self.assertNotIn("ignored", repo_map)
+
+        js_entry = fidx["frontend/js/viewport3d.js"]
+        sym_dict = {name: span for name, span in js_entry["symbols"]}
+        self.assertEqual(sym_dict["snapWallIntersection"], (2, 9))
+        self.assertEqual(sym_dict["handleWallDrag"], (11, 16))
+        self.assertEqual(sym_dict["Viewport3D.onPointerUp"], (19, 21))
+
+    def test_two_pass_scout_context_curates_and_avoids_keyword_bloat(self):
+        fe = self.repo / "frontend" / "js"
+        fe.mkdir(parents=True)
+        (fe / "viewport3d.js").write_text(
+            "function initScene() {\n    return 1;\n}\n\n"
+            "function snapWallIntersection(a, b) {\n    // flush wall snap\n    return a;\n}\n\n"
+            "function onPointerUp(ev) {\n    // check wall intersect on drop\n    return ev;\n}\n",
+            encoding="utf-8",
+        )
+        # Noisy CSS file mentioning "wall" that should NOT be dumped when curated targets exist
+        (fe / "theme.css").write_text("/* wall color */\n.wall { border: 1px solid #ccc; }\n", encoding="utf-8")
+        (self.repo / "layout.py").write_text(
+            "def place_bathroom_fixtures(room):\n    return room\n",
+            encoding="utf-8",
+        )
+
+        calls = []
+
+        def mock_llm(_sys_p, user_p, **_kw):
+            calls.append(user_p)
+            if len(calls) == 1:
+                return json.dumps({
+                    "goals": [
+                        {
+                            "symptom": "wall intersections not flush",
+                            "mechanism": "wall snap intersection",
+                            "queries": ["snapWallIntersection", "flush", "wall"],
+                            "file_hints": ["viewport3d.js"],
+                        },
+                        {
+                            "symptom": "objects intersecting walls on drop",
+                            "mechanism": "pointerup drop check",
+                            "queries": ["onPointerUp", "intersect"],
+                            "file_hints": ["viewport3d.js"],
+                        },
+                        {
+                            "symptom": "bathroom positioning awkward",
+                            "mechanism": "bathroom fixture layout",
+                            "queries": ["place_bathroom_fixtures", "bathroom"],
+                            "file_hints": ["layout.py"],
+                        },
+                    ],
+                    "extra_queries": [],
+                }), "mock-2b"
+            return json.dumps({
+                "reasoning": "Wall snap & drop live in viewport3d.js; bathroom layout in layout.py; ignored theme.css.",
+                "coverage": [
+                    {"goal": "wall intersections", "covered_by": "viewport3d.js:snapWallIntersection"},
+                    {"goal": "drop collision", "covered_by": "viewport3d.js:onPointerUp"},
+                    {"goal": "bathroom", "covered_by": "layout.py:place_bathroom_fixtures"},
+                ],
+                "targets": [
+                    {"file": "frontend/js/viewport3d.js", "symbol": "snapWallIntersection", "start": 0, "end": 0, "reason": "wall flush"},
+                    {"file": "frontend/js/viewport3d.js", "symbol": "onPointerUp", "start": 0, "end": 0, "reason": "drop check"},
+                    {"file": "layout.py", "symbol": "place_bathroom_fixtures", "start": 0, "end": 0, "reason": "bathroom"},
+                ],
+                "fallback_keywords": ["wall"],
+            }), "mock-2b"
+
+        orig = r.call_local_llm
+        r.call_local_llm = mock_llm
+        try:
+            res = r.scout_context("wall intersections not flush, drop check, bathroom awkward", self.repo)
+        finally:
+            r.call_local_llm = orig
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Top matching locations", calls[1])
+        self.assertIn("snapWallIntersection", calls[1])
+        self.assertEqual(res["keywords"], [])  # curated targets found -> no noisy keyword dump
+        ctx = res["ctx_text"]
+        self.assertIn("===== SCOUT REASONING =====", ctx)
+        self.assertIn("ignored theme.css", ctx)
+        self.assertIn("### frontend\\js\\viewport3d.js L5-8" if r.IS_WIN else "viewport3d.js L5-8", ctx)
+        self.assertIn("place_bathroom_fixtures", ctx)
+        self.assertNotIn("border: 1px solid #ccc", ctx)  # noisy CSS excluded from FETCHED CODE
+
+    def test_ignores_non_needed_extensions_and_expands_small_helpers(self):
+        assets = self.repo / "assets"
+        assets.mkdir()
+        (assets / "logo.png").write_bytes(b"\x89PNG\r\n")
+        (self.repo / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        (self.repo / "bundle.min.js").write_text("function x(){}\n", encoding="utf-8")
+        (self.repo / "ui.py").write_text(
+            "def work_area():\n"
+            "    return (0, 0, 1920, 1040)\n\n"
+            "def show_toast(msg):\n"
+            "    bounds = work_area()\n"
+            "    return bounds, msg\n",
+            encoding="utf-8",
+        )
+        repo_map, fidx = r.scan_repo(self.repo)
+        self.assertNotIn("logo.png", repo_map)
+        self.assertNotIn(".gitignore", repo_map)
+        self.assertNotIn("bundle.min.js", repo_map)
+        self.assertNotIn("[assets]", repo_map)
+
+        expanded = r._finalize_curated_targets(
+            [{"file": "ui.py", "symbol": "show_toast", "start": 0, "end": 0, "reason": "toast"}],
+            fidx,
+            {},
+        )
+        syms = [t["symbol"] for t in expanded]
+        self.assertIn("show_toast", syms)
+        self.assertIn("work_area", syms)
+    def test_two_pass_scout_context_fallback_when_llm_offline(self):
+        (self.repo / "wall_snap.js").write_text(
+            "function snapWallToCorner(wall) {\n    return wall;\n}\n",
+            encoding="utf-8",
+        )
+        orig = r.call_local_llm
+
+        def boom(*_a, **_kw):
+            raise RuntimeError("offline")
+
+        r.call_local_llm = boom
+        try:
+            res = r.scout_context("snapWallToCorner wall", self.repo)
+        finally:
+            r.call_local_llm = orig
+
+        self.assertEqual(res["model_used"], "fallback")
+        self.assertTrue(any("wall_snap.js" in t["file"] for t in res["targets"]))
+        self.assertIn("snapWallToCorner", res["ctx_text"])
+
+    def test_scout_plan_parses_json_without_executing_anything(self):
+        orig = r.call_local_llm
+        r.call_local_llm = lambda *a, **kw: (
+            '{"targets":[{"file":"app.py","symbol":"alpha","start":0,"end":0,"reason":"helper"}],'
+            '"keywords":["Worker"]}',
+            "mock-model",
+        )
+        try:
+            targets, kws, model_id = r.scout_plan("fix alpha", "[.]\n  app.py (6L)")
+        finally:
+            r.call_local_llm = orig
+        self.assertEqual(model_id, "mock-model")
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["symbol"], "alpha")
+        self.assertEqual(kws, ["Worker"])
+
+    def test_scout_plan_fallback_on_llm_error(self):
+        orig = r.call_local_llm
+        def boom(*_a, **_kw):
+            raise RuntimeError("offline")
+        r.call_local_llm = boom
+        try:
+            targets, kws, model_id = r.scout_plan("update settings.json", "[.]\n  settings.json (1L)")
+        finally:
+            r.call_local_llm = orig
+        self.assertEqual(model_id, "fallback")
+        self.assertTrue(any(t["file"] == "settings.json" for t in targets))
+        self.assertTrue(kws)
+
+    def test_compose_scout_prompt_allow_dirty_tree(self):
+        orig_flag = r.CFG.get("allow_dirty_tree")
+        try:
+            r.CFG["allow_dirty_tree"] = False
+            p_clean = r.compose_scout_prompt("fix bug", "CTX")
+            self.assertNotIn("git status --porcelain", p_clean)
+
+            p_override = r.compose_scout_prompt("fix bug", "CTX", allow_dirty=True)
+            self.assertIn("OVERRIDE: Allow dirty git tree is ENABLED", p_override)
+            self.assertIn("git status --porcelain", p_override)
+
+            r.CFG["allow_dirty_tree"] = True
+            p_cfg = r.compose_scout_prompt("fix bug", "CTX")
+            self.assertIn("OVERRIDE: Allow dirty git tree is ENABLED", p_cfg)
+        finally:
+            r.CFG["allow_dirty_tree"] = orig_flag
+
+    def test_allow_dirty_tree_config_persists(self):
+        orig_cfg_path = r.CONFIG_PATH
+        orig_flag = r.CFG.get("allow_dirty_tree")
+        try:
+            r.CONFIG_PATH = self.repo / "config.json"
+            self.assertFalse(r.load_config()["allow_dirty_tree"])
+            self.assertTrue(r.set_config_bool("allow_dirty_tree", True))
+            self.assertTrue(r.CFG["allow_dirty_tree"])
+            self.assertTrue(r.load_config()["allow_dirty_tree"])
+        finally:
+            r.CONFIG_PATH = orig_cfg_path
+            r.CFG["allow_dirty_tree"] = orig_flag
+
+
+class FenceParsing(unittest.TestCase):
+    def test_plain_fence(self):
+        b = r.extract_blocks("Intro\n```python\nprint(1)\n```\nOutro")
+        self.assertEqual(b, [{"lang": "python", "code": "print(1)"}])
+
+    def test_weird_language_tags(self):
+        self.assertEqual(r.extract_blocks("```c++\nint x;\n```")[0]["lang"], "c++")
+        b = r.extract_blocks('```python title="a.py"\nprint(1)\n```')
+        self.assertEqual(b, [{"lang": "python", "code": "print(1)"}])
+        self.assertEqual(r.extract_blocks("```{.python}\nx=1\n```")[0]["lang"], "python")
+
+    def test_nested_fence_inside_here_string(self):
+        t = "```powershell\n$s = @'\n```python\nx=1\n```\n'@\n```"
+        b = r.extract_blocks(t)
+        self.assertEqual(len(b), 1)
+        self.assertIn("```python", b[0]["code"])
+        self.assertTrue(b[0]["code"].endswith("'@"))
+
+    def test_four_backtick_outer(self):
+        t = "````md\n```python\nx=1\n```\n````"
+        b = r.extract_blocks(t)
+        self.assertEqual(len(b), 1)
+        self.assertIn("```python", b[0]["code"])
+
+    def test_tilde_fence_and_multiple_blocks(self):
+        b = r.extract_blocks("~~~ps1\nls\n~~~\ntext\n```py\nx=1\n```")
+        self.assertEqual([x["lang"] for x in b], ["ps1", "py"])
+
+    def test_indentation_and_crlf_preserved(self):
+        self.assertEqual(r.extract_blocks("  x = 1\n  y = 2")[0]["code"], "  x = 1\n  y = 2")
+        b = r.extract_blocks("```python\r\na = 1\r\nb = 2\r\n```\r\n")
+        self.assertEqual(b[0]["code"], "a = 1\r\nb = 2")
+
+    def test_stray_closing_fence(self):
+        b = r.extract_blocks("git status\n```\n\nSome prose after")
+        self.assertEqual(b[0]["code"], "git status")
+
+    def test_bare_fence_after_prose_is_an_opener(self):
+        b = r.extract_blocks("Run this:\n```\ngit status\n```")
+        self.assertEqual(b[0]["code"], "git status")
+
+    def test_unclosed_fence(self):
+        self.assertEqual(r.extract_blocks("```python\nprint(1)")[0]["code"], "print(1)")
+
+    def test_inline_triple_backticks_are_not_fences(self):
+        self.assertFalse(r.has_fence("use ```code``` inline"))
+
+
+class Detection(unittest.TestCase):
+    PROSE = [
+        "Write a function that parses the config file.",
+        "Directory structure looks fine to me, thanks.",
+        "Category: bugs\nStatus (open) - see notes; priority = high",
+        "# Summary of changes\nWe fixed the parser.",
+        "Please open utils.py and check it.",
+        "Import statements should be sorted.",
+        "pipeline is slow today",
+        "make sure to commit first",
+    ]
+
+    def test_prose_is_ignored_from_any_source(self):
+        for t in self.PROSE:
+            self.assertFalse(snip(t, known=False), t)
+
+    def test_commands_detected_anywhere(self):
+        for t in ["git status", "python tests/run_all.py", "Get-ChildItem | Select-Object Name",
+                  "$code = @'\nx\n'@", "import os, sys", "from pathlib import Path",
+                  "```\nls\n```", "python -m scripts.repo_map"]:
+            self.assertTrue(snip(t), t)
+
+    def test_unfenced_multiline_code_needs_known_source(self):
+        code = "x = compute(a, b)\nif x:\n    print(x)\nresult = {'a': x}"
+        self.assertFalse(snip(code, known=False))
+        self.assertTrue(snip(code, known=True))
+
+    def test_known_source_still_rejects_prose(self):
+        self.assertFalse(snip("This is a long answer.\nIt has several sentences.\nNone of them is code.", known=True))
+
+    def test_own_output_never_retriggers(self):
+        self.assertFalse(snip("Exit code: 0\nfine"))
+        self.assertFalse(snip("x\n\n--- git status --short ---\n M a.py"))
+
+    def test_whitespace_only(self):
+        for t in ["", " ", "   \n", "\n\n\t"]:
+            self.assertFalse(snip(t))
+
+
+class Routing(unittest.TestCase):
+    def runner(self, text):
+        b = r.extract_blocks(text)
+        return r.detect_runner(b[0]["lang"], b[0]["code"])
+
+    def test_unfenced_python_patch_goes_to_python(self):
+        self.assertEqual(self.runner("import re\ntxt = open('a.py').read()\nassert txt.count('x') == 1\n"), "python")
+
+    def test_tag_wins_over_first_word(self):
+        self.assertEqual(self.runner("```python\ndir = 'x'\nprint(dir)\n```"), "python")
+        self.assertEqual(self.runner("```py\nprint(1)\n```"), "python")
+        self.assertEqual(self.runner("```python3\nprint(1)\n```"), "python")
+
+    def test_ps_wrapper_with_embedded_python_stays_powershell(self):
+        t = "$code = @'\nimport re\nimport os\ndef f():\n    return 1\nassert f()\n'@\nSet-Content __run.py $code"
+        self.assertEqual(self.runner(t), "powershell")
+        self.assertEqual(self.runner("```python\n" + t + "\n```"), "powershell")  # mis-tagged
+
+    def test_fast_classify_kinds(self):
+        fc = lambda t: r.fast_classify(r.extract_blocks(t))
+        self.assertEqual(fc("```powershell\npython -m scripts.repo_map\n```")["kind"], "repo_map")
+        self.assertEqual(fc("```powershell\nGet-Content a | Out-File inspect_ctx.txt\n```")["kind"], "inspect")
+        self.assertEqual(fc("```powershell\npython tests/run_all.py\n```")["kind"], "patch")
+        self.assertEqual(fc("```python\nprint(1)\n```")["runner"], "python")
+        self.assertIsNone(fc("```\nsome ambiguous words here\n```"))
+        self.assertIsNone(fc("```powershell\na\n```\n```python\nb\n```"))  # multi-block -> LLM
+
+    def test_normalize_plan_survives_garbage(self):
+        blocks = r.extract_blocks("```python\nprint(1)\n```")
+        p = r.normalize_plan({"kind": "banana", "block_index": "x", "risk": None}, blocks)
+        self.assertEqual((p["kind"], p["block_index"], p["risk"], p["runner"]), ("other", 0, "medium", "python"))
+        p = r.normalize_plan({"kind": "repo_map", "block_index": 99}, blocks)  # LLM claims repo_map falsely
+        self.assertEqual((p["kind"], p["block_index"]), ("other", 0))
+
+    def test_ps_header_skipped_for_param_and_using(self):
+        self.assertTrue(r._needs_bare_start("# c\nparam([string]$x)\n$x"))
+        self.assertTrue(r._needs_bare_start("using namespace System.IO\nls"))
+        self.assertFalse(r._needs_bare_start("Get-ChildItem"))
+
+
+class Danger(unittest.TestCase):
+    def test_labels(self):
+        self.assertIn("file deletion", r.find_dangers("Remove-Item foo"))
+        self.assertIn("git discard/force", r.find_dangers("git reset --hard HEAD~1"))
+        self.assertIn("git discard/force", r.find_dangers("git push origin main --force"))
+        self.assertIn("network access", r.find_dangers("curl http://x"))
+        self.assertIn("dynamic code execution", r.find_dangers("iex $s"))
+        self.assertEqual(r.find_dangers("python tests/run_all.py"), [])
+        self.assertEqual(r.find_dangers("del x\nprint(1)"), [])  # python `del` statement is fine
+
+
+class Runner(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        (self.repo / "helper.py").write_text("X = 42\n", encoding="utf-8")
+        r.CFG["python_exe"] = sys.executable
+        r.REPO_DIR = self.repo
+
+    def test_runs_python_verbatim_and_imports_repo_modules(self):
+        rc, out, _ = r.run_snippet("import helper\nprint(helper.X)\nprint('Привет فارسی')", "python", self.repo, 20)
+        self.assertEqual(rc, 0)
+        self.assertIn("42", out)
+        self.assertIn("فارسی", out)
+
+    def test_no_temp_files_left_in_repo(self):
+        r.run_snippet("print(1)", "python", self.repo, 20)
+        self.assertEqual(sorted(p.name for p in self.repo.iterdir()), ["helper.py"])
+
+    def test_nonzero_exit_and_stderr(self):
+        rc, out, _ = r.run_snippet("import sys\nprint('o')\nsys.stderr.write('e')\nsys.exit(3)", "python", self.repo, 20)
+        self.assertEqual(rc, 3)
+        self.assertIn("[stderr]", out)
+
+    def test_stdin_is_closed_so_input_cannot_hang(self):
+        rc, out, _ = r.run_snippet("input('x')", "python", self.repo, 20)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("EOFError", out)
+
+    def test_timeout_kills_process(self):
+        t0 = __import__("time").time()
+        rc, out, _ = r.run_snippet("import time\ntime.sleep(60)", "python", self.repo, 1)
+        self.assertLess(__import__("time").time() - t0, 15)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("timed out", out)
+
+    def test_clip_output(self):
+        s = "a" * 1000
+        self.assertEqual(r.clip_output(s, 0), s)
+        c = r.clip_output(s, 100)
+        self.assertIn("truncated 900", c)
+        self.assertLess(len(c), 200)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

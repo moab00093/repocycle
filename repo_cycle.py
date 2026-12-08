@@ -1,0 +1,3066 @@
+"""Repo Cycle - clipboard-driven snippet runner + local CTX scout for a local git repo.
+
+Python 3.10+, Windows 10/11 (the pure-logic parts also import on other OSes
+so they can be unit-tested; see test_repo_cycle.py).
+"""
+from __future__ import annotations
+
+import ast
+import ctypes
+import json
+import logging
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from ctypes import wintypes
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+try:  # tkinter is missing in headless test environments
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, scrolledtext
+except ImportError:  # pragma: no cover
+    tk = filedialog = messagebox = scrolledtext = None
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+LOG_PATH = BASE_DIR / "repo_cycle.log"
+IS_WIN = os.name == "nt"
+POLL_MS = 150
+
+# === LOGGING SETUP ===
+logger = logging.getLogger("repo_cycle")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    try:
+        _handler = RotatingFileHandler(LOG_PATH, maxBytes=512_000, backupCount=2, encoding="utf-8")
+        _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(threadName)s: %(message)s"))
+        logger.addHandler(_handler)
+    except OSError:  # read-only dir etc.: never fail at import because of logging
+        logger.addHandler(logging.NullHandler())
+
+
+def _sys_excepthook(exc_type, exc_value, exc_tb):
+    logger.critical("Uncaught main-thread exception", exc_info=(exc_type, exc_value, exc_tb))
+
+
+def _thread_excepthook(args):
+    logger.critical(
+        "Uncaught exception in thread %s",
+        getattr(args.thread, "name", "?"),
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+
+sys.excepthook = _sys_excepthook
+threading.excepthook = _thread_excepthook
+
+# === CONFIG ===
+DEFAULT_CONFIG: dict = {
+    "repo_dir": r"C:\path\to\your\repo",
+    "llm_url": "http://127.0.0.1:1234/v1/chat/completions",
+    "model": "minicpm5-2b",          # use the exact identifier run.cmd loads; "auto" = first non-embedding model
+    "context_length": 32768,
+    "eval_batch_size": 512,
+    "no_think_prefill": False,
+    "llm_params": {"temperature": 0.7, "top_p": 0.95, "min_p": 0.0, "reasoning_effort": "none"},
+    "python_exe": "",                # "" = repo .venv if present, else python from PATH
+    "source_title_hints": ["chat"],  # window-title fragments; [] = treat every source as chat
+    "exec_timeout_sec": 600,
+    "max_output_chars": 60000,
+    "confirm_dangerous": True,       # ask before running snippets that match DANGER_PATTERNS
+    "stop_lm_studio_on_exit": True,  # Stop button / closing the window unloads the model and stops LM Studio
+    "allow_dirty_tree": False,       # override clean-tree rule in Scout prompts & patch warnings
+}
+
+CFG: dict = json.loads(json.dumps(DEFAULT_CONFIG))
+REPO_DIR = Path(CFG["repo_dir"])
+_CACHED_MODEL_ID: str | None = None
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
+        logger.info("Created default config at %s", CONFIG_PATH)
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"config.json is not valid JSON: {e}") from e
+    if not isinstance(loaded, dict):
+        raise ValueError("config.json must contain a JSON object")
+    cfg = {**DEFAULT_CONFIG, **loaded}
+    params = loaded.get("llm_params", {})
+    cfg["llm_params"] = {**DEFAULT_CONFIG["llm_params"], **(params if isinstance(params, dict) else {})}
+    if not isinstance(cfg["source_title_hints"], list):
+        cfg["source_title_hints"] = [str(cfg["source_title_hints"])]
+    return cfg
+
+
+def init_config() -> None:
+    global CFG, REPO_DIR, _CACHED_MODEL_ID
+    CFG = load_config()
+    REPO_DIR = Path(str(CFG["repo_dir"]))
+    _CACHED_MODEL_ID = None
+
+
+def set_repo_dir(path: str) -> Path:
+    """Switch the active repo and persist it to config.json (other keys are preserved)."""
+    global REPO_DIR
+    p = Path(os.path.normpath(path))
+    if not p.is_dir():
+        raise ValueError(f"Not a folder: {p}")
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {}
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    data["repo_dir"] = str(p)
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)  # atomic: a crash can never leave a half-written config
+    REPO_DIR = p
+    CFG["repo_dir"] = str(p)
+    logger.info("repo_dir set to %s", p)
+    return p
+
+
+def set_config_bool(key: str, value: bool) -> bool:
+    """Update a boolean flag in CFG and persist it atomically to config.json."""
+    val = bool(value)
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {}
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    data[key] = val
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
+    CFG[key] = val
+    logger.info("%s set to %s", key, val)
+    return val
+
+
+# === WIN32 HELPERS ===
+user32 = kernel32 = None
+if IS_WIN:
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        user32.GetClipboardData.restype = wintypes.HANDLE
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+    except Exception:  # pragma: no cover
+        logger.exception("Win32 setup failed")
+        user32 = kernel32 = None
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+ERROR_ALREADY_EXISTS = 183
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_MUTEX = None
+
+
+def set_dpi_awareness() -> None:
+    if not IS_WIN:
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def acquire_single_instance() -> bool:
+    global _MUTEX
+    if not (IS_WIN and kernel32):
+        return True
+    _MUTEX = kernel32.CreateMutexW(None, False, "Local\\RepoCycle_SingleInstance")
+    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+
+
+def get_clip_seq() -> int:
+    if not user32:
+        return -1
+    try:
+        return int(user32.GetClipboardSequenceNumber())
+    except Exception:
+        return -1
+
+
+def _open_clipboard(retries: int = 10, delay: float = 0.02) -> bool:
+    for _ in range(retries):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(delay)
+    return False
+
+
+def get_clip_text() -> str | None:
+    """Return clipboard text verbatim (CRLF preserved).
+
+    ''   -> clipboard holds no text format (image, files, ...)
+    None -> clipboard could not be opened (locked by another app); retry later
+    """
+    if not user32:
+        return None
+    if not _open_clipboard():
+        return None
+    try:
+        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return ""
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def set_clip_text(text: str) -> bool:
+    if not user32:
+        return False
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not handle:
+        return False
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        kernel32.GlobalFree(handle)
+        return False
+    ctypes.memmove(ptr, data, len(data))
+    kernel32.GlobalUnlock(handle)
+    if not _open_clipboard():
+        kernel32.GlobalFree(handle)
+        return False
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+            kernel32.GlobalFree(handle)
+            return False
+        return True  # the system owns the memory now
+    finally:
+        user32.CloseClipboard()
+
+
+def foreground_title() -> str:
+    if not user32:
+        return ""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        n = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def work_area(fallback: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    if user32:
+        try:
+            rect = wintypes.RECT()
+            if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                return rect.left, rect.top, rect.right, rect.bottom
+        except Exception:
+            pass
+    return fallback
+
+
+# === FENCE PARSING ===
+_FENCE_LINE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+
+
+def _parse_fence(line: str):
+    """Return (marker, info) if `line` is a fence line, else None."""
+    m = _FENCE_LINE.match(line.rstrip("\r\n"))
+    if not m:
+        return None
+    marker, info = m.group(1), m.group(2).strip()
+    if marker[0] == "`" and "`" in info:  # "```code```" inline, not a fence
+        return None
+    return marker, info
+
+
+def _lang_from_info(info: str) -> str:
+    token = info.strip().lstrip("{.").split()[0] if info.strip().lstrip("{.") else ""
+    return token.rstrip("}").lower() or "text"
+
+
+def extract_blocks(text: str) -> list[dict]:
+    """Split text into fenced code blocks; preserves the code verbatim (line endings included)."""
+    lines = text.splitlines(keepends=True)
+    n = len(lines)
+    blocks: list[dict] = []
+    saw_fence = False
+    i = 0
+    while i < n:
+        f = _parse_fence(lines[i])
+        if f is None:
+            i += 1
+            continue
+        saw_fence = True
+        marker, info = f
+        ch, size = marker[0], len(marker)
+
+        if not info and not blocks:
+            # A bare fence with code-looking text before it and no later fence is a
+            # stray closing fence (the copy started in the middle of a block).
+            before = "".join(lines[:i]).strip("\r\n")
+            later_fences = any(_parse_fence(l) for l in lines[i + 1:])
+            if before.strip() and not later_fences and _is_strong_code(before):
+                blocks.append({"lang": "raw", "code": before})
+                i += 1
+                continue
+
+        depth = 0
+        body: list[str] = []
+        j = i + 1
+        while j < n:
+            g = _parse_fence(lines[j])
+            if g and g[0][0] == ch:
+                gm, ginfo = g
+                if not ginfo and len(gm) >= size:
+                    if depth == 0:
+                        break
+                    if len(gm) == size:
+                        depth -= 1
+                elif ginfo and len(gm) == size:
+                    depth += 1
+            body.append(lines[j])
+            j += 1
+        code = "".join(body).strip("\r\n")  # keep indentation of the first line
+        if code.strip():
+            blocks.append({"lang": _lang_from_info(info), "code": code})
+        i = j + 1  # unclosed fence: j == n, consumes the rest
+
+    if blocks:
+        return blocks
+    cleaned = "".join(l for l in lines if not _parse_fence(l)) if saw_fence else text
+    return [{"lang": "raw", "code": cleaned.strip("\r\n")}]
+
+
+def has_fence(text: str) -> bool:
+    return any(_parse_fence(l) for l in text.splitlines())
+
+
+# === SNIPPET DETECTION ===
+_VERBS = (
+    "Get|Set|New|Remove|Out|Select|Write|Read|Invoke|Test|Copy|Move|Add|Import|Export|Start|Stop|"
+    "Join|Split|Sort|Measure|Format|Clear|Rename|Compare|Resolve|ConvertTo|ConvertFrom"
+)
+_CMD_START = re.compile(
+    r"^(?:"
+    r"\$\w+\s*=|\$\w+\.\w+|@['\"]\s*$|"
+    rf"(?:{_VERBS})-[A-Z]\w+(?:\s|$)|"
+    r"(?:python3?|py|pytest|ruff|pip3?|uv|npm|npx|pwsh|powershell|git|lms)\s+[-\w./\\\"'].*|"
+    r"cd\s+\S+|"
+    r"import\s+[\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*\s*$|"
+    r"from\s+[\w.]+\s+import\s+[\w.*,\s()]+$|"
+    r"def\s+\w+\s*\(.*\)\s*(?:->.*)?:\s*$|class\s+\w+.*:\s*$|"
+    r"\[IO\.File\]::|\[System\.\w+"
+    r")"
+)
+STRONG_MARKERS = (
+    "$code", "__run.py", "__ctx.py", "inspect_ctx.txt", "scripts.repo_map",
+    "tests/run_all.py", "[IO.File]::", "Set-Clipboard",
+)
+OWN_OUTPUT_MARKERS = (
+    "--- git diff --stat ---",
+    "--- git status --short ---",
+    "===== REPO MAP =====",
+    "All relevant repository context is attached above.",
+)
+_CODE_CHARS = re.compile(r"[={}();|$\[\]<>\\]")
+
+
+def _is_strong_code(code: str) -> bool:
+    if any(m in code for m in STRONG_MARKERS):
+        return True
+    first = next((l for l in code.splitlines() if l.strip()), "").strip()
+    return bool(first and _CMD_START.match(first))
+
+
+def _loose_code_score(code: str) -> bool:
+    """Used only when the copy came from a known source window (chat)."""
+    lines = [l for l in code.splitlines() if l.strip()]
+    if len(lines) < 2:
+        return False
+    codey = sum(1 for l in lines if _CODE_CHARS.search(l) or l.startswith(("    ", "\t")))
+    prosey = sum(1 for l in lines if re.search(r"[.!?:]\s*$", l) and not _CODE_CHARS.search(l))
+    return codey / len(lines) >= 0.6 and prosey / len(lines) < 0.5
+
+
+def looks_like_snippet(raw: str, blocks: list[dict], known_source: bool = False) -> bool:
+    s = raw.strip()
+    if len(s) < 3:
+        return False
+    if s.startswith("Exit code:") or any(m in s for m in OWN_OUTPUT_MARKERS):
+        return False
+    if has_fence(raw):
+        return True
+    code = blocks[0]["code"]
+    if _is_strong_code(code):
+        return True
+    return known_source and _loose_code_score(code)
+
+
+PS_LANGS = {"powershell", "ps1", "pwsh", "ps", "posh", "shell", "sh", "bash", "cmd", "bat", "batch", "console", "terminal"}
+PY_LANGS = {"python", "py", "python3", "py3"}
+_PS_STRONG = re.compile(r"^\s*\$\w+\s*=|\[IO\.File\]::|\bSet-Content\b|\bWrite-Host\b|@['\"]\s*$", re.M)
+_PY_LINE = re.compile(
+    r"^\s*(?:import\s+\w|from\s+[\w.]+\s+import\s|def\s+\w+\s*\(|class\s+\w+|if\s+__name__|print\(|"
+    r"with\s+open\(|try:\s*$|except\b.*:\s*$|elif\b.*:\s*$|else:\s*$|for\s+\w+\s+in\s.*:\s*$|"
+    r"while\b.*:\s*$|assert\s|raise\s+\w|return\b|@\w+)"
+)
+_PS_LINE = re.compile(
+    rf"^\s*(?:\$\w+|(?:{_VERBS})-[A-Z]\w+|@['\"]\s*$|['\"]@|\[[A-Za-z.]+\]::|&\s|\.\\|"
+    r"python3?\s|py\s|git\s|pytest\b|ruff\b|pip3?\s|npm\s|cd\s|ls\b|dir\b|foreach\s*\(|param\s*\()"
+)
+
+
+def detect_runner(lang: str, code: str) -> str:
+    """Deterministic runner choice. The LLM never decides how code is executed."""
+    l = (lang or "").lower()
+    if l in PY_LANGS:
+        return "powershell" if _PS_STRONG.search(code) else "python"  # mis-tagged PS wrapper
+    if l in PS_LANGS:
+        return "powershell"
+    if _PS_STRONG.search(code):
+        return "powershell"
+    lines = code.splitlines()
+    py = sum(1 for ln in lines if _PY_LINE.match(ln))
+    ps = sum(1 for ln in lines if _PS_LINE.match(ln))
+    return "python" if py > ps else "powershell"
+
+
+def fast_classify(blocks: list[dict]) -> dict | None:
+    if len(blocks) != 1:
+        return None
+    code, lang = blocks[0]["code"], blocks[0]["lang"]
+    runner = detect_runner(lang, code)
+    nlines = code.count("\n") + 1
+
+    def plan(kind, risk, summary):
+        return {"kind": kind, "block_index": 0, "runner": runner, "risk": risk, "summary": summary}
+
+    if "scripts.repo_map" in code and nlines <= 8 and "__run.py" not in code:
+        return plan("repo_map", "low", "Generate repo_structure.txt")
+    if ("inspect_ctx.txt" in code or "__ctx.py" in code) and "__run.py" not in code:
+        return plan("inspect", "low", "Slice lines to inspect_ctx.txt")
+    if "__run.py" in code or "tests/run_all.py" in code or "txt.count(" in code:
+        return plan("patch", "medium", "Apply atomic patch & run tests")
+    if lang in PS_LANGS or lang in PY_LANGS or _is_strong_code(code):
+        label = "Python snippet" if runner == "python" else "PowerShell command"
+        return plan("other", "low", f"Run {label}")
+    return None
+
+
+# === DANGER CHECKS ===
+DANGER_PATTERNS = [
+    ("file deletion", r"\bRemove-Item\b|\brm\s+-|\brd\s+/s|\brmdir\s+/s|\bdel\s+/|\bos\.(?:remove|unlink|rmdir)\(|\bshutil\.rmtree\(|\.unlink\("),
+    ("git discard/force", r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--|restore\b|stash\s+(?:drop|clear)|branch\s+-D|push\b[^\n]*(?:--force|\s-f\b))"),
+    ("network access", r"\bInvoke-WebRequest\b|\bInvoke-RestMethod\b|\bcurl\b|\bwget\b|\biwr\b|\birm\b|urllib\.request|\brequests\.(?:get|post)"),
+    ("dynamic code execution", r"\bInvoke-Expression\b|\biex\b|-EncodedCommand|FromBase64String|\bexec\(|\beval\("),
+    ("system change", r"Set-ExecutionPolicy|\breg\s+(?:add|delete)\b|\bnetsh\b|\bschtasks\b|\bsc\s+(?:delete|stop)\b|Stop-Computer|Restart-Computer|\bshutdown\b|\bformat\s+[a-z]:"),
+]
+_DANGER_RE = [(label, re.compile(rx, re.IGNORECASE)) for label, rx in DANGER_PATTERNS]
+
+
+def find_dangers(code: str) -> list[str]:
+    return [label for label, rx in _DANGER_RE if rx.search(code)]
+
+
+# === LLM ===
+CLASSIFY_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "snippet_classification",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["repo_map", "inspect", "patch", "other"]},
+                "block_index": {"type": "integer"},
+                "risk": {"type": "string", "enum": ["low", "medium", "high"]},
+                "summary": {"type": "string"},
+            },
+            "required": ["kind", "block_index", "risk", "summary"],
+            "additionalProperties": False,
+        },
+    },
+}
+SCOUT_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "ctx_scout_plan",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {"type": "string"},
+                            "symbol": {"type": "string"},
+                            "start": {"type": "integer"},
+                            "end": {"type": "integer"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["file", "symbol", "start", "end", "reason"],
+                        "additionalProperties": False,
+                    },
+                },
+                "keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+            },
+            "required": ["targets", "keywords"],
+            "additionalProperties": False,
+        },
+    },
+}
+SCOUT_PROBE_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "ctx_scout_probe",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "goals": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "need": {"type": "string"},
+                            "q": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["need", "q"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["goals"],
+            "additionalProperties": False,
+        },
+    },
+}
+SCOUT_CURATE_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "ctx_scout_curate",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "reasoning": {"type": "string"},
+                "pick_ids": {"type": "array", "items": {"type": "integer"}},
+                "extra": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {"type": "string"},
+                            "symbol": {"type": "string"},
+                        },
+                        "required": ["file", "symbol"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["reasoning", "pick_ids", "extra"],
+            "additionalProperties": False,
+        },
+    },
+}
+VALID_KINDS = {"repo_map", "inspect", "patch", "other"}
+VALID_RISKS = {"low", "medium", "high"}
+
+
+def normalize_plan(plan: dict, blocks: list[dict]) -> dict:
+    """Validate whatever the LLM/fast path produced; runner is always chosen deterministically."""
+    try:
+        idx = int(plan.get("block_index", 0))
+    except (TypeError, ValueError):
+        idx = 0
+    idx = min(max(idx, 0), len(blocks) - 1)
+    code, lang = blocks[idx]["code"], blocks[idx]["lang"]
+    kind = plan.get("kind") if plan.get("kind") in VALID_KINDS else "other"
+    if kind == "repo_map" and "scripts.repo_map" not in code:
+        kind = "other"
+    if kind == "inspect" and "inspect_ctx.txt" not in code and "__ctx.py" not in code:
+        kind = "other"
+    risk = plan.get("risk") if plan.get("risk") in VALID_RISKS else "medium"
+    summary = str(plan.get("summary") or "").strip()[:120] or "Run snippet"
+    return {"kind": kind, "block_index": idx, "runner": detect_runner(lang, code), "risk": risk, "summary": summary}
+
+
+def base_server_url() -> str:
+    return re.split(r"/(?:api/)?v1/", CFG["llm_url"], maxsplit=1)[0]
+
+
+def resolve_model_id() -> str:
+    global _CACHED_MODEL_ID
+    configured = (CFG.get("model") or "auto").strip()
+    if configured.lower() != "auto":
+        return configured
+    if _CACHED_MODEL_ID:
+        return _CACHED_MODEL_ID
+    with urllib.request.urlopen(base_server_url() + "/v1/models", timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    ids = [m["id"] for m in (data.get("data") or []) if "embed" not in m["id"].lower()]
+    if not ids:
+        raise RuntimeError("No chat model available in LM Studio (/v1/models is empty).")
+    _CACHED_MODEL_ID = ids[0]
+    logger.info("model=auto resolved to %s", _CACHED_MODEL_ID)
+    return _CACHED_MODEL_ID
+
+
+def _post_json(url: str, payload: dict, timeout: float = 60.0) -> dict:
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def call_local_llm(
+    system_prompt: str,
+    user_prompt: str,
+    json_mode: bool = False,
+    max_tokens: int = 300,
+    response_schema: dict | None = None,
+    timeout: float = 60.0,
+) -> tuple[str, str]:
+    global _CACHED_MODEL_ID
+    model_id = resolve_model_id()
+    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+    if CFG.get("no_think_prefill", False):
+        messages.append({"role": "assistant", "content": "<think>\n\n</think>\n\n"})
+    payload = {"model": model_id, "messages": messages, "max_tokens": max_tokens, **CFG.get("llm_params", {})}
+    if json_mode:
+        payload["response_format"] = response_schema or CLASSIFY_SCHEMA
+
+    data, last_err = None, ""
+    # Progressively drop parameters the server rejects with HTTP 400.
+    for drop in ((), ("response_format",), ("response_format", "reasoning_effort")):
+        if drop and not any(k in payload for k in drop):
+            continue
+        attempt = {k: v for k, v in payload.items() if k not in drop}
+        try:
+            data = _post_json(CFG["llm_url"], attempt, timeout=timeout)
+            break
+        except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:300]}"
+            logger.warning("LLM %s", last_err)
+            if e.code != 400 or "unload" in last_err.lower():
+                raise RuntimeError(last_err) from e
+        except urllib.error.URLError as e:
+            _CACHED_MODEL_ID = None
+            raise RuntimeError(f"LLM server unreachable: {e.reason}") from e
+    if data is None:
+        raise RuntimeError(last_err or "LLM request failed")
+
+    text = (data["choices"][0]["message"].get("content") or "")
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip(), model_id
+
+
+def classify_snippet(raw_text: str, blocks: list[dict]) -> tuple[dict, str]:
+    preview = "\n\n".join(f"[Block {i} | lang={b['lang']}]\n{b['code'][:1200]}" for i, b in enumerate(blocks))
+    sys_prompt = (
+        "Classify this code snippet for a Windows git repo. Reply with ONLY valid JSON:\n"
+        '{"kind":"repo_map|inspect|patch|other","block_index":0,"risk":"low|medium|high","summary":"<12 words"}\n'
+        "block_index = the block the user should run. kind rules: 'repo_map' ONLY if running scripts.repo_map; "
+        "'inspect' if dumping lines to inspect_ctx.txt; 'patch' if modifying files or running __run.py; otherwise 'other'."
+    )
+    content, model_id = call_local_llm(sys_prompt, f"Context:\n{raw_text[:600]}\n\nBlocks:\n{preview}", json_mode=True)
+    match = re.search(r"\{.*\}", content, re.DOTALL)
+    if not match:
+        raise ValueError(f"Expected JSON, got: {content[:120]}")
+    return json.loads(match.group(0)), model_id
+
+
+def triage_failure(output: str) -> str:
+    try:
+        msg, _ = call_local_llm(
+            "Summarize the root cause of this command/test failure in one concise sentence.",
+            output[-2500:], json_mode=False, max_tokens=160,
+        )
+        return msg
+    except Exception:
+        logger.exception("triage_failure failed")
+        return ""
+
+
+# === CTX SCOUT (multi-language indexing + 2-pass Think -> Probe -> Pick IDs -> Slice) ===
+CTX_SKIP = {
+    ".git", "__pycache__", "node_modules", ".venv", "venv", "backups", "workspaces", "fonts",
+    "target", "dist", "build", "out", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "coverage",
+}
+CTX_EXT = {
+    ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx",
+    ".html", ".css", ".json", ".md", ".txt",
+    ".sql", ".yaml", ".yml", ".toml", ".ps1", ".cmd",
+}
+_CTX_IGNORE_NAMES = {
+    "inspect_ctx.txt", "__ctx.py", "repo_structure.txt", "repo_cycle.log",
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+}
+CTX_MAXF, CTX_MAXTOT, CTX_WIN, CTX_MAXSPAN = 500_000, 200_000, 15, 200
+_GENERIC_KW = {
+    "get", "set", "data", "item", "items", "self", "cls", "true", "false", "none", "null", "undefined",
+    "return", "import", "from", "const", "let", "var", "function", "async", "await", "class",
+    "the", "and", "for", "with", "this", "that", "into", "when", "they", "them", "dont", "doesnt",
+    "should", "shouldnt", "cannot", "cant", "could", "would", "something", "awkward", "bugs", "bug",
+    "fix", "move", "moved", "spot", "same", "other", "all", "way", "down", "rule", "rules", "logic", "system", "object", "objects", "placement", "position", "positioning",
+}
+_TARGET_MAX_LINES = 600
+_DEFAULT_WHOLE_LINES = 160
+
+_JS_CONTROL_KW = {
+    "if", "for", "while", "switch", "catch", "else", "try", "do", "with",
+    "return", "throw", "new", "typeof", "delete", "void", "await", "case", "default",
+}
+_JS_BANNER = re.compile(r"^\s*(?://|/\*)\s*(?:={3,}|-{3,})\s*([^=*/-]+?)\s*(?:={3,}|-{3,})?\s*(?:\*/)?\s*$")
+_JS_DECL_FN = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(")
+_JS_DECL_CLASS = re.compile(r"^(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)\b")
+_JS_DECL_VAR_FN = re.compile(
+    r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+    r"(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"
+)
+_JS_DECL_PROP_FN = re.compile(
+    r"^(?:static\s+|get\s+|set\s+|async\s+)*([A-Za-z_$][\w$]*)\s*"
+    r"(?::\s*(?:async\s+)?(?:function\b|\(.*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)|\(.*\)\s*\{)"
+)
+_CSS_BANNER = re.compile(r"^\s*/\*\s*(?:={3,}|-{3,})\s*([^*]+?)\s*(?:={3,}|-{3,})?\s*\*/\s*$")
+_HTML_BANNER = re.compile(r"^\s*<!--\s*(?:={2,}|-{2,})?\s*([^-]+?)\s*(?:={2,}|-{2,})?\s*-->\s*$")
+_HTML_BLOCK_TAG = re.compile(r"<(script|style)\b", re.I)
+_HTML_ID = re.compile(r"""<(script|style|section|main|header|footer|form|dialog|template|div)\b[^>]*\bid=["']([^"']+)["']""", re.I)
+
+
+def _js_lex_line(line: str, state: dict) -> tuple[str, int, int]:
+    """Strip comments/strings/regexes from a JS/TS line and track brace depth accurately."""
+    depth_before = state["depth"]
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    quote: str | None = None
+    in_regex = False
+    regex_class = False
+    last_sig = state["last_sig"]
+    regex_prev_chars = set("(=,:;[!&|?{}~^+-*%<>")
+
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+
+        if state["in_block_comment"]:
+            if ch == "*" and nxt == "/":
+                state["in_block_comment"] = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if state["in_template"] and state["tpl_expr_depth"] == 0:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "$" and nxt == "{":
+                state["tpl_expr_depth"] = 1
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "`":
+                state["in_template"] = False
+                out.append("`")
+                last_sig = "`"
+                i += 1
+                continue
+            i += 1
+            continue
+
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                out.append(quote)
+                last_sig = quote
+                quote = None
+            i += 1
+            continue
+
+        if in_regex:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "[":
+                regex_class = True
+            elif ch == "]" and regex_class:
+                regex_class = False
+            elif ch == "/" and not regex_class:
+                in_regex = False
+                last_sig = "/"
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            state["in_block_comment"] = True
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            state["in_template"] = True
+            out.append("`")
+            i += 1
+            continue
+        if ch == "/" and (last_sig == "" or last_sig in regex_prev_chars):
+            in_regex = True
+            regex_class = False
+            i += 1
+            continue
+
+        if ch == "{":
+            if state["in_template"] and state["tpl_expr_depth"] > 0:
+                state["tpl_expr_depth"] += 1
+            else:
+                state["depth"] += 1
+        elif ch == "}":
+            if state["in_template"] and state["tpl_expr_depth"] > 0:
+                state["tpl_expr_depth"] -= 1
+                if state["tpl_expr_depth"] == 0:
+                    out.append(" ")
+                    i += 1
+                    continue
+            elif state["depth"] > 0:
+                state["depth"] -= 1
+
+        out.append(ch)
+        if not ch.isspace():
+            last_sig = ch
+        i += 1
+
+    state["last_sig"] = last_sig
+    return "".join(out).strip(), depth_before, state["depth"]
+
+
+def _match_js_header(header: str) -> tuple[str, bool] | None:
+    s = header.strip()
+    if not s or s.startswith(("return ", "throw ", "if ", "if(", "for ", "for(", "while ", "while(", "switch ", "catch ")):
+        return None
+    for rx, is_cls in ((_JS_DECL_CLASS, True), (_JS_DECL_FN, False), (_JS_DECL_VAR_FN, False), (_JS_DECL_PROP_FN, False)):
+        m = rx.match(s)
+        if m:
+            name = m.group(1)
+            if name not in _JS_CONTROL_KW:
+                return name, is_cls
+    return None
+
+
+def _scan_js_symbols(lines: list[str]) -> tuple[list[tuple[int, int]], list[tuple[str, tuple[int, int]]], list[str]]:
+    """Scan JS/TS files for functions, classes, methods, arrow handlers, and section banners."""
+    state = {"in_block_comment": False, "in_template": False, "tpl_expr_depth": 0, "depth": 0, "last_sig": ""}
+    clean_lines: list[str] = []
+    stack: list[tuple[str, int, int, bool]] = []  # (name, start_ln, open_depth, is_class)
+    raw_items: list[tuple[int, int, str, int, bool]] = []  # (start, end, name, indent_lvl, is_banner)
+
+    for idx, raw_ln in enumerate(lines):
+        lineno = idx + 1
+        b_m = _JS_BANNER.match(raw_ln)
+        if b_m and not state["in_block_comment"] and not state["in_template"]:
+            label = b_m.group(1).strip()
+            if len(label) >= 3:
+                raw_items.append((lineno, lineno, f"[{label}]", 0, True))
+
+        clean, d_before, d_after = _js_lex_line(raw_ln, state)
+        clean_lines.append(clean)
+
+        if d_after > d_before and d_before <= 3:
+            matched = _match_js_header(clean)
+            start_ln = lineno
+            if matched is None and idx > 0 and clean.lstrip().startswith((")", "=>", "{")):
+                for k in range(idx - 1, max(-1, idx - 5), -1):
+                    prev = clean_lines[k]
+                    if not prev or prev.endswith((";", "}", "{")):
+                        break
+                    joined = " ".join(clean_lines[k:idx + 1])
+                    matched = _match_js_header(joined)
+                    if matched is not None:
+                        start_ln = k + 1
+                        break
+            if matched is not None:
+                name, is_cls = matched
+                parent_cls = next((s[0] for s in reversed(stack) if s[3]), None)
+                display_name = f"{parent_cls}.{name}" if (parent_cls and not is_cls) else name
+                stack.append((display_name, start_ln, d_before, is_cls))
+        elif d_after == d_before and d_before <= 2 and "{" in clean and "}" in clean:
+            matched = _match_js_header(clean)
+            if matched is not None:
+                name, _ = matched
+                parent_cls = next((s[0] for s in reversed(stack) if s[3]), None)
+                display_name = f"{parent_cls}.{name}" if parent_cls else name
+                raw_items.append((lineno, lineno, display_name, 1 if parent_cls else 0, False))
+
+        while stack and d_after <= stack[-1][2]:
+            name, start_ln, _, _is_cls = stack.pop()
+            raw_items.append((start_ln, lineno, name, 1 if "." in name else 0, False))
+
+    n_lines = len(lines)
+    while stack:
+        name, start_ln, _, _ = stack.pop()
+        raw_items.append((start_ln, n_lines, name, 1 if "." in name else 0, False))
+
+    raw_items.sort(key=lambda x: (x[0], -x[1]))
+    spans: list[tuple[int, int]] = []
+    symbols: list[tuple[str, tuple[int, int]]] = []
+    map_rows: list[str] = []
+    for s, e, name, indent_lvl, is_banner in raw_items:
+        pad = "      " if indent_lvl else "    "
+        if is_banner:
+            map_rows.append(f"{pad}L{s}: {name}")
+            continue
+        spans.append((s, e))
+        symbols.append((name, (s, e)))
+        if "." in name:
+            symbols.append((name.split(".", 1)[1], (s, e)))
+        map_rows.append(f"{pad}L{s}-{e}: {name}")
+    return spans, symbols, map_rows
+
+
+def _scan_css_symbols(lines: list[str]) -> tuple[list[tuple[int, int]], list[tuple[str, tuple[int, int]]], list[str]]:
+    spans: list[tuple[int, int]] = []
+    symbols: list[tuple[str, tuple[int, int]]] = []
+    map_rows: list[str] = []
+    depth = 0
+    cur_sel: tuple[str, int] | None = None
+    for idx, raw in enumerate(lines):
+        ln = idx + 1
+        bm = _CSS_BANNER.match(raw)
+        if bm:
+            map_rows.append(f"    L{ln}: [{bm.group(1).strip()}]")
+        s = re.sub(r"/\*.*?\*/", "", raw).strip()
+        if not s:
+            continue
+        opens = s.count("{")
+        closes = s.count("}")
+        if depth == 0 and opens > 0:
+            sel = s.split("{", 1)[0].strip()[:60]
+            if sel:
+                if closes >= opens:
+                    spans.append((ln, ln))
+                    symbols.append((sel, (ln, ln)))
+                    map_rows.append(f"    L{ln}-{ln}: {sel}")
+                else:
+                    cur_sel = (sel, ln)
+        depth = max(0, depth + opens - closes)
+        if cur_sel and depth == 0:
+            sel, sln = cur_sel
+            spans.append((sln, ln))
+            symbols.append((sel, (sln, ln)))
+            map_rows.append(f"    L{sln}-{ln}: {sel}")
+            cur_sel = None
+    return spans, symbols, map_rows
+
+
+def _scan_html_symbols(lines: list[str]) -> tuple[list[tuple[int, int]], list[tuple[str, tuple[int, int]]], list[str]]:
+    spans: list[tuple[int, int]] = []
+    symbols: list[tuple[str, tuple[int, int]]] = []
+    map_rows: list[str] = []
+    block_start: tuple[str, int] | None = None
+    for idx, raw in enumerate(lines):
+        ln = idx + 1
+        bm = _HTML_BANNER.match(raw)
+        if bm and len(bm.group(1).strip()) >= 3:
+            map_rows.append(f"    L{ln}: [{bm.group(1).strip()[:50]}]")
+        if block_start:
+            tag, sln = block_start
+            if f"</{tag}>" in raw.lower():
+                spans.append((sln, ln))
+                symbols.append((tag, (sln, ln)))
+                map_rows.append(f"    L{sln}-{ln}: <{tag}>")
+                block_start = None
+            continue
+        m_id = _HTML_ID.search(raw)
+        if m_id:
+            tag, elem_id = m_id.group(1).lower(), m_id.group(2)
+            label = f"#{elem_id}"
+            spans.append((ln, min(len(lines), ln + 30)))
+            symbols.append((label, (ln, min(len(lines), ln + 30))))
+            symbols.append((elem_id, (ln, min(len(lines), ln + 30))))
+            map_rows.append(f"    L{ln}: <{tag} id={elem_id}>")
+        m_blk = _HTML_BLOCK_TAG.search(raw)
+        if m_blk:
+            tag = m_blk.group(1).lower()
+            if f"</{tag}>" not in raw.lower():
+                block_start = (tag, ln)
+    return spans, symbols, map_rows
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not ranges:
+        return []
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(ranges):
+        if merged and a <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _subtract_ranges(ranges: list[tuple[int, int]], covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not ranges or not covered:
+        return ranges
+    out: list[tuple[int, int]] = []
+    cov = _merge_ranges(covered)
+    for a, b in ranges:
+        cur_a, cur_b = a, b
+        for ca, cb in cov:
+            if cb < cur_a:
+                continue
+            if ca > cur_b:
+                break
+            if ca > cur_a:
+                out.append((cur_a, ca - 1))
+            cur_a = cb + 1
+            if cur_a > cur_b:
+                break
+        if cur_a <= cur_b:
+            out.append((cur_a, cur_b))
+    return out
+
+
+def _resolve_target_entry(file_ref: str, file_index: dict[str, dict]) -> dict | None:
+    ref = str(file_ref or "").strip().strip("\"'`").replace("\\", "/")
+    while ref.startswith("./"):
+        ref = ref[2:]
+    if not ref:
+        return None
+    if ref in file_index:
+        return file_index[ref]
+    ref_l = ref.lower()
+    for k, entry in file_index.items():
+        if k.lower() == ref_l:
+            return entry
+    suffix_matches = [entry for k, entry in file_index.items() if k.lower().endswith("/" + ref_l) or Path(k).name.lower() == ref_l]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    return None
+
+
+def _ranges_for_target(target: dict, entry: dict) -> list[tuple[int, int]]:
+    lines = entry["lines"]
+    n = len(lines)
+    if n == 0:
+        return []
+    try:
+        start = int(target.get("start") or 0)
+    except (TypeError, ValueError):
+        start = 0
+    try:
+        end = int(target.get("end") or 0)
+    except (TypeError, ValueError):
+        end = 0
+    symbol = str(target.get("symbol") or "").strip()
+
+    if start > 0:
+        a = max(1, min(start, n))
+        b = max(a, min(end, n)) if end >= start else min(n, a + 80)
+        if b - a + 1 > _TARGET_MAX_LINES:
+            b = a + _TARGET_MAX_LINES - 1
+        return [(a, b)]
+
+    if symbol:
+        sym_l = symbol.lower()
+        exact = [sp for name, sp in entry["symbols"] if name == symbol]
+        if not exact:
+            exact = [sp for name, sp in entry["symbols"] if name.lower() == sym_l]
+        if not exact:
+            exact = [sp for name, sp in entry["symbols"] if name.lower().endswith("." + sym_l)]
+        if exact:
+            clamped = []
+            for s, e in exact:
+                a, b = max(1, s), min(n, e)
+                if b - a + 1 > _TARGET_MAX_LINES:
+                    b = a + _TARGET_MAX_LINES - 1
+                clamped.append((a, b))
+            return _merge_ranges(clamped)
+        hits = [i for i, ln in enumerate(lines, 1) if sym_l in ln.lower()]
+        if hits:
+            return _merge_ranges([(max(1, h - CTX_WIN), min(n, h + CTX_WIN)) for h in hits[:8]])
+
+    b = min(n, _TARGET_MAX_LINES if n <= _TARGET_MAX_LINES else _DEFAULT_WHOLE_LINES)
+    return [(1, b)]
+
+
+def scan_repo(repo_dir: Path) -> tuple[str, dict[str, dict]]:
+    """Walk repo_dir once and build (repo_map, file_index) using only needed CTX_EXT files."""
+    rows: list[str] = []
+    file_index: dict[str, dict] = {}
+
+    for root_dir, dirs, files in os.walk(repo_dir):
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in CTX_SKIP and not d.startswith(".") and not d.startswith("_test_")
+        )
+        dir_rows: list[str] = []
+        for f in sorted(files):
+            fl = f.lower()
+            if (
+                f in _CTX_IGNORE_NAMES
+                or f.startswith("_test_")
+                or fl.endswith((".min.js", ".min.css", ".map"))
+            ):
+                continue
+            p = Path(root_dir) / f
+            ext = p.suffix.lower()
+            if ext not in CTX_EXT:
+                continue
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                continue
+            if sz > CTX_MAXF:
+                continue
+
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            lines = txt.splitlines()
+            rel = os.path.relpath(p, repo_dir)
+            rel_key = rel.replace("\\", "/")
+            dir_rows.append("  %s (%dL)" % (f, len(lines)))
+            spans: list[tuple[int, int]] = []
+            symbols: list[tuple[str, tuple[int, int]]] = []
+            if ext == ".py":
+                try:
+                    for n in ast.parse(txt).body:
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            s = min([n.lineno] + [d.lineno for d in n.decorator_list])
+                            dir_rows.append("    L%d-%d: %s" % (s, n.end_lineno, n.name))
+                            spans.append((s, n.end_lineno))
+                            symbols.append((n.name, (s, n.end_lineno)))
+                            if isinstance(n, ast.ClassDef):
+                                for m in n.body:
+                                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                        ms = min([m.lineno] + [d.lineno for d in m.decorator_list])
+                                        dir_rows.append("      L%d-%d: %s" % (ms, m.end_lineno, m.name))
+                                        spans.append((ms, m.end_lineno))
+                                        symbols.append((f"{n.name}.{m.name}", (ms, m.end_lineno)))
+                                        symbols.append((m.name, (ms, m.end_lineno)))
+                except Exception as e:
+                    dir_rows.append("    !parse_error: %s" % e)
+            elif ext in (".js", ".mjs", ".ts", ".tsx", ".jsx"):
+                spans, symbols, map_rows = _scan_js_symbols(lines)
+                dir_rows.extend(map_rows[:140])
+                if len(map_rows) > 140:
+                    dir_rows.append(f"    ... ({len(map_rows) - 140} more JS symbols)")
+            elif ext == ".css":
+                spans, symbols, map_rows = _scan_css_symbols(lines)
+                dir_rows.extend(map_rows[:80])
+            elif ext == ".html":
+                spans, symbols, map_rows = _scan_html_symbols(lines)
+                dir_rows.extend(map_rows[:80])
+
+            file_index[rel_key] = {
+                "rel": rel,
+                "key": rel_key,
+                "ext": ext,
+                "lines": lines,
+                "spans": spans,
+                "symbols": symbols,
+            }
+
+        if dir_rows:
+            rows.append("\n[%s]" % os.path.relpath(root_dir, repo_dir))
+            rows.extend(dir_rows)
+
+    return "\n".join(rows), file_index
+
+
+def build_ctx_map_and_dump(
+    repo_dir: Path,
+    keywords: list[str] | None = None,
+    targets: list[dict] | None = None,
+    file_index: dict[str, dict] | None = None,
+    repo_map: str | None = None,
+    scout_notes: str = "",
+) -> tuple[str, str, int]:
+    """Build the repo map and deterministically fetch requested targets/keyword slices.
+
+    If both `keywords` and `targets` are None/empty, returns (repo_map, "", 0).
+    Otherwise writes `inspect_ctx.txt` and returns (repo_map, full_ctx, block_count).
+    """
+    keys = [k.lower() for k in (keywords or []) if str(k).strip()]
+    clean_targets = _clean_targets(targets or [])
+    if file_index is None or repo_map is None:
+        repo_map, file_index = scan_repo(repo_dir)
+
+    if not keys and not clean_targets:
+        return repo_map, "", 0
+
+    dumps, total, truncated = [], 0, False
+    manifest_lines: list[str] = []
+    target_ranges_by_key: dict[str, list[tuple[int, int]]] = {}
+    for t in clean_targets:
+        entry = _resolve_target_entry(t["file"], file_index)
+        if entry is None:
+            manifest_lines.append(f"- [not found] {t['file']}" + (f" ({t['symbol']})" if t["symbol"] else ""))
+            continue
+        tranges = _ranges_for_target(t, entry)
+        if not tranges:
+            continue
+        target_ranges_by_key.setdefault(entry["key"], []).extend(tranges)
+        span_txt = ", ".join(f"L{a}-{b}" for a, b in tranges)
+        sym_txt = f" ({t['symbol']})" if t["symbol"] else ""
+        rsn_txt = f" - {t['reason']}" if t["reason"] else ""
+        manifest_lines.append(f"- {entry['rel']} {span_txt}{sym_txt}{rsn_txt}")
+
+    covered_by_key: dict[str, list[tuple[int, int]]] = {}
+    for key, raw_ranges in target_ranges_by_key.items():
+        if truncated:
+            break
+        entry = file_index[key]
+        lines = entry["lines"]
+        merged = _merge_ranges(raw_ranges)
+        covered_by_key[key] = merged
+        for a, b in merged:
+            block = "\n".join("%d: %s" % (i, lines[i - 1]) for i in range(a, b + 1))
+            if total + len(block) > CTX_MAXTOT:
+                dumps.append("### TRUNCATED: size cap hit, ask for narrower targets")
+                truncated = True
+                break
+            total += len(block)
+            dumps.append("### %s L%d-%d\n%s" % (entry["rel"], a, b, block))
+
+    if keys and not truncated:
+        for entry in file_index.values():
+            if truncated:
+                break
+            lines, spans = entry["lines"], entry["spans"]
+            hits = [i for i, ln in enumerate(lines, 1) if any(k in ln.lower() for k in keys)]
+            if not hits:
+                continue
+            ranges: list[tuple[int, int]] = []
+            for h in hits:
+                inside = [sp for sp in spans if sp[0] <= h <= sp[1] and sp[1] - sp[0] < CTX_MAXSPAN]
+                ranges.append(
+                    min(inside, key=lambda sp: sp[1] - sp[0])
+                    if inside
+                    else (max(1, h - CTX_WIN), min(len(lines), h + CTX_WIN))
+                )
+            merged = _subtract_ranges(_merge_ranges(ranges), covered_by_key.get(entry["key"], []))
+            for a, b in merged:
+                block = "\n".join("%d: %s" % (i, lines[i - 1]) for i in range(a, b + 1))
+                if total + len(block) > CTX_MAXTOT:
+                    dumps.append("### TRUNCATED: size cap hit, ask for narrower keywords")
+                    truncated = True
+                    break
+                total += len(block)
+                dumps.append("### %s L%d-%d\n%s" % (entry["rel"], a, b, block))
+
+    ag = repo_dir / "AGENTS.md"
+    agtxt = ag.read_text(encoding="utf-8", errors="ignore")[:30_000] if ag.exists() else "(no AGENTS.md)"
+    manifest_parts = []
+    if manifest_lines:
+        manifest_parts.append("\n".join(manifest_lines))
+    if keys:
+        manifest_parts.append(f"Keywords: {keys}")
+    manifest_txt = "\n".join(manifest_parts) if manifest_parts else "(none)"
+    notes_section = f"\n\n===== SCOUT REASONING =====\n{scout_notes.strip()}" if scout_notes.strip() else ""
+    out = (
+        "===== AGENTS.md =====\n" + agtxt
+        + "\n\n===== REPO MAP =====\n" + repo_map
+        + notes_section
+        + "\n\n===== NECESSARY CODE LIST =====\n" + manifest_txt
+        + "\n\n===== FETCHED CODE =====\n\n"
+        + "\n\n".join(dumps) + "\n"
+    )
+    (repo_dir / "inspect_ctx.txt").write_text(out, encoding="utf-8")
+    return repo_map, out, len(dumps)
+
+
+def _clean_keywords(raw_kws: list[str], limit: int = 28) -> list[str]:
+    seen, out = set(), []
+    for kw in raw_kws:
+        k = str(kw).strip().strip("\"'`")
+        kl = k.lower()
+        if len(k) < 2 or kl in _GENERIC_KW or kl in seen:
+            continue
+        seen.add(kl)
+        out.append(k)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _clean_targets(raw_targets: list, limit: int = 20) -> list[dict]:
+    seen: set[tuple[str, str, int, int]] = set()
+    out: list[dict] = []
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            continue
+        f = str(item.get("file") or item.get("path") or "").strip().strip("\"'`")
+        if not f:
+            continue
+        sym = str(item.get("symbol") or "").strip()
+        try:
+            start = max(0, int(item.get("start") or 0))
+        except (TypeError, ValueError):
+            start = 0
+        try:
+            end = max(0, int(item.get("end") or 0))
+        except (TypeError, ValueError):
+            end = 0
+        reason = str(item.get("reason") or "").strip()[:140]
+        key = (f.replace("\\", "/").lower(), sym.lower(), start, end)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"file": f, "symbol": sym, "start": start, "end": end, "reason": reason})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _fallback_targets_from_map(task: str, repo_map: str, tokens: list[str]) -> list[dict]:
+    """Deterministic fallback: pick files in repo_map whose name/symbols match task tokens."""
+    tok_l = [t.lower() for t in tokens if len(t) >= 3]
+    if not tok_l:
+        return []
+    cur_dir = "."
+    matches: list[dict] = []
+    for ln in repo_map.splitlines():
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur_dir = s[1:-1]
+        elif ln.startswith("  ") and not ln.startswith("    ") and "(" in s:
+            fname = s.split(" (", 1)[0].strip()
+            fl = fname.lower()
+            if any(t in fl for t in tok_l):
+                rel = fname if cur_dir == "." else f"{cur_dir}/{fname}"
+                matches.append({"file": rel, "symbol": "", "start": 0, "end": 0, "reason": "filename match"})
+    return _clean_targets(matches, limit=10)
+
+
+def _prompt_char_budget() -> int:
+    ctx_len = int(CFG.get("context_length", 12288) or 12288)
+    return min(14_000, max(6_000, int(ctx_len * 0.65)))
+
+
+def _file_only_repo_map(repo_map: str, max_chars: int = 5000) -> str:
+    """Compact file tree (dirs + filenames only) for fast Stage-1 query planning."""
+    lines = [ln for ln in repo_map.splitlines() if not ln.startswith("    ")]
+    res = "\n".join(lines)
+    return res[:max_chars] if len(res) > max_chars else res
+
+
+def _compact_repo_map(repo_map: str, max_chars: int, priority_files: set[str] | None = None) -> str:
+    """Keep all filenames visible while trimming deep symbol lines only if map exceeds max_chars."""
+    if len(repo_map) <= max_chars:
+        return repo_map
+    prio = {p.lower() for p in (priority_files or set())}
+    out: list[str] = []
+    cur_dir = "."
+    cur_file = ""
+    sym_count = 0
+    for ln in repo_map.splitlines():
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur_dir = s[1:-1]
+            out.append(ln)
+        elif ln.startswith("  ") and not ln.startswith("    "):
+            fname = s.split(" (", 1)[0].strip()
+            rel = fname if cur_dir == "." else f"{cur_dir}/{fname}"
+            cur_file = rel.replace("\\", "/").lower()
+            sym_count = 0
+            out.append(ln)
+        elif ln.startswith("    "):
+            sym_count += 1
+            limit = 60 if (cur_file in prio or any(p in cur_file for p in prio)) else 8
+            if sym_count <= limit:
+                out.append(ln)
+            elif sym_count == limit + 1 and limit > 0:
+                out.append("    ...")
+        else:
+            out.append(ln)
+    res = "\n".join(out)
+    return res[:max_chars] if len(res) > max_chars else res
+
+
+def _split_task_goals_fallback(task: str) -> list[dict]:
+    parts = [p.strip() for p in re.split(r"[\r\n;]+|,\s+(?=[a-zA-Z]{3,}\s)", task) if p.strip()]
+    if not parts:
+        parts = [task.strip()]
+    goals = []
+    for p in parts[:8]:
+        toks = _clean_keywords(re.findall(r"[A-Za-z0-9_.-]{3,}", p), limit=8)
+        goals.append({
+            "symptom": p[:160],
+            "mechanism": "direct keyword match",
+            "queries": toks or [p[:25]],
+            "file_hints": [],
+        })
+    return goals
+
+
+def _symbol_outline_for_p1(repo_map: str, file_index: dict[str, dict] | None = None, max_chars: int = 5500) -> str:
+    """Compact .py/.js symbol-name directory (~2KB) for Stage 1 without CSS/HTML or line-number bloat."""
+    if not file_index:
+        return _file_only_repo_map(repo_map, max_chars)
+    by_dir: dict[str, list[str]] = {}
+    for entry in file_index.values():
+        rel = entry["key"]
+        d = rel.rsplit("/", 1)[0] if "/" in rel else "."
+        fname = rel.rsplit("/", 1)[-1]
+        ext = entry.get("ext") or Path(fname).suffix.lower()
+        if ext in (".py", ".js", ".mjs", ".ts", ".tsx", ".jsx") and entry["symbols"]:
+            seen = set()
+            names = []
+            for sname, _ in entry["symbols"]:
+                short = sname.rsplit(".", 1)[-1]
+                if short not in seen:
+                    seen.add(short)
+                    names.append(short)
+            line = f"  {fname}: {', '.join(names[:85])}"
+        else:
+            line = f"  {fname}"
+        by_dir.setdefault(d, []).append(line)
+    rows = []
+    for d in sorted(by_dir):
+        rows.append(f"[{d}]")
+        rows.extend(by_dir[d])
+    res = "\n".join(rows)
+    return res[:max_chars] if len(res) > max_chars else res
+
+
+def _scout_probe_plan(
+    task: str,
+    repo_map: str,
+    file_index: dict[str, dict] | None = None,
+) -> tuple[list[dict], list[str], str]:
+    """Pass 1: Break task into goals + search queries grounded in .py/.js symbol names."""
+    t0 = time.perf_counter()
+    sys_prompt = (
+        "Stage 1 codebase scout. Split EVERY distinct bug/requirement into its own goal with 3-6 search terms. "
+        "Reply ONLY with valid JSON.\n"
+        'Example: {"goals":[{"need":"door blocked by shoerack","q":["hitsDoorZone","door","shoerack","_populateRoomFurniture"]},'
+        '{"need":"wall intersection not flush","q":["_applyWallDragDelta","_resolveFloorWallIntersections","flush","drag"]}]}\n'
+        "Rules:\n"
+        "- Check FILES & SYMBOLS below and put matching exact function/method names in 'q' (especially frontend .js methods for 3D/drag/furniture/UI bugs!).\n"
+        "- Never copy example text literally; describe each real bug from Task.\n"
+        "- Do NOT merge separate bugs; avoid generic words like rule, logic, system, object, placement, fix, bug."
+    )
+    outline = _symbol_outline_for_p1(repo_map, file_index, 5500)
+    user_prompt = f"Task:\n{task.strip()}\n\nFILES & SYMBOLS:\n{outline}"
+    fallback_goals = _split_task_goals_fallback(task)
+    try:
+        content, model_id = call_local_llm(
+            sys_prompt, user_prompt, json_mode=True, max_tokens=480, response_schema=SCOUT_PROBE_SCHEMA
+        )
+        match = re.search(r"\{.*\}", content, re.DOTALL)
+        if not match:
+            raise ValueError(f"Expected JSON, got: {content[:120]}")
+        data = json.loads(match.group(0))
+        goals: list[dict] = []
+        for g in (data.get("goals") or [])[:10]:
+            if not isinstance(g, dict):
+                continue
+            need = str(g.get("need") or g.get("symptom") or "").strip()
+            mech = str(g.get("mechanism") or "").strip()
+            raw_q = g.get("q") if g.get("q") is not None else (g.get("queries") or [])
+            qs = _clean_keywords([str(x) for x in raw_q], limit=8)
+            hints = [str(x).strip().strip("\"'`") for x in (g.get("file_hints") or []) if str(x).strip()][:4]
+            if need.startswith("<") and need.endswith(">"):
+                need = ""
+            if (need or qs) and qs:
+                goals.append({"symptom": need or ", ".join(qs[:3]), "mechanism": mech, "queries": qs, "file_hints": hints})
+        extra = _clean_keywords([str(x) for x in (data.get("extra_queries") or [])], limit=8)
+        if goals and not (len(fallback_goals) >= 2 and len(goals) < 2):
+            logger.info("Scout Pass 1 (%s, %d chars) took %.2fs -> %d goals",
+                        model_id, len(user_prompt), time.perf_counter() - t0, len(goals))
+            return goals, extra, model_id
+        if goals and len(fallback_goals) >= 2:
+            logger.warning("Scout Pass 1 collapsed %d clauses into %d goal; using clause split",
+                           len(fallback_goals), len(goals))
+            extra = _clean_keywords(extra + [q for g in goals for q in g["queries"]], limit=10)
+            return fallback_goals, extra, model_id
+    except Exception:
+        logger.exception("LLM _scout_probe_plan failed; using deterministic goal split")
+
+    extra = _clean_keywords(re.findall(r"[A-Za-z0-9_.-]{3,}", task), limit=12)
+    return fallback_goals, extra, "fallback"
+
+def _enclosing_symbol(lineno: int, symbols: list[tuple[str, tuple[int, int]]]) -> tuple[str, int, int] | None:
+    best = None
+    best_span = 10**9
+    for name, (sa, sb) in symbols:
+        if sa <= lineno <= sb:
+            span_len = sb - sa
+            if span_len < best_span or (span_len == best_span and "." in name):
+                best = (name, sa, sb)
+                best_span = span_len
+    return best
+
+
+def _build_probe_digest(
+    goals: list[dict],
+    extra_queries: list[str],
+    file_index: dict[str, dict],
+    max_chars: int = 8500,
+) -> tuple[str, dict[int, list[dict]], set[str], dict[int, dict]]:
+    """Probe repo locally (0 ms) and build numbered CANDIDATES [1..N] without dumping files."""
+    goal_terms: dict[int, list[str]] = {}
+    goal_hints: dict[int, list[str]] = {}
+    all_terms: list[str] = []
+    for gi, g in enumerate(goals):
+        raw_t = list(g.get("queries") or [])
+        if not raw_t:
+            raw_t = re.findall(r"[A-Za-z0-9_.-]{4,}", g.get("symptom") or "")
+        terms = [t.lower() for t in _clean_keywords(raw_t, limit=12)]
+        goal_terms[gi] = terms
+        goal_hints[gi] = [h.lower() for h in (g.get("file_hints") or []) if h]
+        for t in terms:
+            if t not in all_terms:
+                all_terms.append(t)
+    for eq in extra_queries:
+        eql = eq.lower()
+        if eql not in all_terms:
+            all_terms.append(eql)
+
+    candidates: list[dict] = []
+    goal_hit_counts = {gi: 0 for gi in range(len(goals))}
+    matched_files: set[str] = set()
+
+    for entry in file_index.values():
+        key_l = entry["key"].lower()
+        lines = entry["lines"]
+        n_lines = len(lines)
+        symbols = entry["symbols"]
+        ext = entry.get("ext") or Path(entry["key"]).suffix.lower()
+        is_doc = ext in (".md", ".txt")
+        is_test = Path(entry["key"]).name.lower().startswith("test_")
+
+        hint_goals = {gi for gi, hs in goal_hints.items() if any(h in key_l for h in hs)}
+        buckets: dict[tuple[str, int, int], dict] = {}
+
+        for sym_name, (sa, sb) in symbols:
+            if sb - sa > 900:
+                continue
+            sym_l = sym_name.lower()
+            matched_sym_goals = set()
+            matched_sym_terms = set()
+            for gi, terms in goal_terms.items():
+                for t in terms:
+                    if t == sym_l or t in sym_l:
+                        matched_sym_goals.add(gi)
+                        matched_sym_terms.add(t)
+            for t in all_terms:
+                if t == sym_l or t in sym_l:
+                    matched_sym_terms.add(t)
+            if matched_sym_terms:
+                bkey = (sym_name, sa, sb)
+                buckets[bkey] = {
+                    "file": entry["rel"],
+                    "key": entry["key"],
+                    "symbol": sym_name,
+                    "start": sa,
+                    "end": sb,
+                    "goals": matched_sym_goals | hint_goals,
+                    "terms": matched_sym_terms,
+                    "sym_match": True,
+                    "previews": [],
+                    "hit_lines": set(),
+                }
+
+        for lineno, ln in enumerate(lines, 1):
+            ln_l = ln.lower()
+            line_terms = [t for t in all_terms if t in ln_l]
+            if not line_terms:
+                continue
+            enc = _enclosing_symbol(lineno, symbols)
+            if enc and (enc[2] - enc[1] <= 900):
+                bkey = enc
+            else:
+                win_start = ((lineno - 1) // 40) * 40 + 1
+                win_end = min(n_lines, win_start + 39)
+                bkey = ("", win_start, win_end)
+
+            b = buckets.get(bkey)
+            if b is None:
+                b = {
+                    "file": entry["rel"],
+                    "key": entry["key"],
+                    "symbol": bkey[0],
+                    "start": bkey[1],
+                    "end": bkey[2],
+                    "goals": set(hint_goals),
+                    "terms": set(),
+                    "sym_match": False,
+                    "previews": [],
+                    "hit_lines": set(),
+                }
+                buckets[bkey] = b
+
+            b["terms"].update(line_terms)
+            b["hit_lines"].add(lineno)
+            for gi, terms in goal_terms.items():
+                if any(t in line_terms for t in terms):
+                    b["goals"].add(gi)
+            if len(b["previews"]) < 2:
+                snippet = ln.strip()[:85]
+                if snippet:
+                    b["previews"].append(f"L{lineno}: {snippet}")
+
+        for b in buckets.values():
+            score = (
+                len(b["goals"]) * 5
+                + len(b["terms"]) * 3
+                + (16 if b["sym_match"] else 0)
+                + (3 if hint_goals else 0)
+                + min(4, len(b["hit_lines"]))
+            )
+            if (is_doc or is_test) and not hint_goals:
+                score = max(1, score - 5)
+            b["score"] = score
+            candidates.append(b)
+            for gi in b["goals"]:
+                goal_hit_counts[gi] = goal_hit_counts.get(gi, 0) + 1
+
+    candidates.sort(key=lambda c: (-c["score"], -len(c["goals"]), c["file"], c["start"]))
+
+    selected: list[dict] = []
+    seen_keys: set[tuple[str, str, int, int]] = set()
+    file_counts: dict[str, int] = {}
+    by_goal: dict[int, list[dict]] = {gi: [] for gi in range(len(goals))}
+
+    file_goals: dict[str, set[int]] = {}
+    for c in candidates:
+        file_goals.setdefault(c["key"], set()).update(c["goals"])
+
+    def add_cand(c: dict, max_per_file: int | None = None):
+        ck = (c["key"], c["symbol"], c["start"], c["end"])
+        if ck in seen_keys:
+            return False
+        cap = max_per_file if max_per_file is not None else (10 if len(file_goals.get(c["key"], ())) >= 2 else 5)
+        if file_counts.get(c["key"], 0) >= cap:
+            return False
+        seen_keys.add(ck)
+        file_counts[c["key"]] = file_counts.get(c["key"], 0) + 1
+        selected.append(c)
+        matched_files.add(c["key"])
+        return True
+
+    for gi in range(len(goals)):
+        gcands = [c for c in candidates if gi in c["goals"]]
+        by_goal[gi] = gcands[:5]
+        for c in gcands[:4]:
+            add_cand(c)
+    for c in candidates:
+        add_cand(c)
+        if len(selected) >= 28:
+            break
+    if len(selected) < 20:
+        for c in candidates:
+            add_cand(c, max_per_file=20)
+            if len(selected) >= 28:
+                break
+
+    digest_lines = ["Goal probe coverage:"]
+    for gi, g in enumerate(goals):
+        cnt = goal_hit_counts.get(gi, 0)
+        digest_lines.append(f"- G{gi + 1} ({g['symptom'][:60]}): {cnt} hit(s)")
+
+    digest_lines.append("\nTop matching locations (CANDIDATES — select by [ID]):")
+    cur_len = sum(len(x) + 1 for x in digest_lines)
+    indexed: dict[int, dict] = {}
+
+    for idx, c in enumerate(selected, 1):
+        sym_lbl = f" :: {c['symbol']}" if c["symbol"] else ""
+        goal_nums = ",".join(str(g + 1) for g in sorted(c["goals"])) or "-"
+        term_list = ", ".join(sorted(c["terms"])[:5])
+        entry_lines = [
+            f"[{idx}] {c['file']}{sym_lbl} (L{c['start']}-{c['end']}) [G:{goal_nums} | {term_list}]"
+        ]
+        for pv in c["previews"]:
+            entry_lines.append(f"    {pv}")
+        chunk = "\n".join(entry_lines)
+        if cur_len + len(chunk) + 1 > max_chars:
+            break
+        indexed[idx] = c
+        digest_lines.append(chunk)
+        cur_len += len(chunk) + 1
+
+    return "\n".join(digest_lines), by_goal, matched_files, indexed
+
+def _dedupe_subsumed_targets(targets: list[dict], file_index: dict[str, dict]) -> list[dict]:
+    """Drop duplicate or subset targets whose resolved spans are already contained in a broader target."""
+    resolved = []
+    for idx, t in enumerate(targets):
+        entry = _resolve_target_entry(t["file"], file_index)
+        if entry is None:
+            resolved.append((idx, t, None, [], 0))
+            continue
+        ranges = _ranges_for_target(t, entry)
+        span_total = sum(b - a + 1 for a, b in ranges)
+        resolved.append((idx, t, entry["key"], ranges, span_total))
+
+    # Process larger spans first so e.g. _populateRoomFurniture (553L) subsumes duplicate hitsDoorZone (7L)
+    ordered = sorted(resolved, key=lambda x: (-x[4], x[0]))
+    kept_indices: set[int] = set()
+    covered_by_key: dict[str, list[tuple[int, int]]] = {}
+    for idx, _t, key, ranges, _sz in ordered:
+        if key is None or not ranges:
+            kept_indices.add(idx)
+            continue
+        cov = covered_by_key.get(key, [])
+        if all(any(ca <= a and b <= cb for ca, cb in cov) for a, b in ranges):
+            continue
+        kept_indices.add(idx)
+        covered_by_key[key] = _merge_ranges(cov + ranges)
+
+    return [t for idx, t in enumerate(targets) if idx in kept_indices]
+
+
+def _expand_small_helpers(
+    targets: list[dict],
+    file_index: dict[str, dict],
+    max_helper_lines: int = 100,
+    max_added: int = 6,
+    max_added_lines: int = 220,
+) -> list[dict]:
+    """Deterministically pull same-file helpers directly called by curated targets."""
+    out = list(targets)
+    existing: set[tuple[str, str]] = set()
+    for t in targets:
+        e = _resolve_target_entry(t["file"], file_index)
+        if e:
+            sym_l = (t.get("symbol") or "").lower()
+            existing.add((e["key"], sym_l))
+            if "." in sym_l:
+                existing.add((e["key"], sym_l.rsplit(".", 1)[-1]))
+
+    added = 0
+    added_lines = 0
+    for t in targets:
+        if added >= max_added or added_lines >= max_added_lines:
+            break
+        entry = _resolve_target_entry(t["file"], file_index)
+        if entry is None or not entry["symbols"]:
+            continue
+        small_syms: dict[str, tuple[str, int, int]] = {}
+        for sname, (sa, sb) in entry["symbols"]:
+            if sb - sa + 1 <= max_helper_lines:
+                short = sname.rsplit(".", 1)[-1]
+                if short not in small_syms:
+                    small_syms[short] = (sname, sa, sb)
+        if not small_syms:
+            continue
+
+        tranges = _ranges_for_target(t, entry)
+        snippet = "\n".join(
+            entry["lines"][ln - 1]
+            for a, b in tranges
+            for ln in range(a, min(b, len(entry["lines"])) + 1)
+        )
+        caller_label = t.get("symbol") or entry["rel"]
+        for call_name in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", snippet):
+            if call_name not in small_syms:
+                continue
+            sname, sa, sb = small_syms[call_name]
+            hlen = sb - sa + 1
+            if added_lines + hlen > max_added_lines:
+                continue
+            if (entry["key"], sname.lower()) in existing or (entry["key"], call_name.lower()) in existing:
+                continue
+            already_covered = False
+            for et in out:
+                ee = _resolve_target_entry(et["file"], file_index)
+                if ee and ee["key"] == entry["key"]:
+                    if any(ea <= sa and sb <= eb for ea, eb in _ranges_for_target(et, entry)):
+                        already_covered = True
+                        break
+            if already_covered:
+                continue
+            existing.add((entry["key"], sname.lower()))
+            existing.add((entry["key"], call_name.lower()))
+            out.append({
+                "file": entry["rel"],
+                "symbol": sname,
+                "start": sa,
+                "end": sb,
+                "reason": f"helper called by {caller_label}",
+            })
+            added += 1
+            added_lines += hlen
+            if added >= max_added or added_lines >= max_added_lines:
+                break
+    return _clean_targets(out, limit=20)
+
+
+def _finalize_curated_targets(
+    raw_targets: list[dict],
+    file_index: dict[str, dict],
+    by_goal: dict[int, list[dict]],
+) -> list[dict]:
+    """Resolve, deduplicate subsets, and expand called same-file helpers."""
+    all_probe: list[dict] = []
+    for gcands in by_goal.values():
+        all_probe.extend(gcands)
+
+    refined: list[dict] = []
+    for t in raw_targets:
+        entry = _resolve_target_entry(t["file"], file_index)
+        if entry is None:
+            refined.append(t)
+            continue
+        has_span = int(t.get("start") or 0) > 0
+        has_sym = bool(str(t.get("symbol") or "").strip())
+        if not has_span and not has_sym and len(entry["lines"]) > _DEFAULT_WHOLE_LINES:
+            file_probes = [p for p in all_probe if p["key"] == entry["key"]]
+            if file_probes:
+                seen_sp = set()
+                for fp in file_probes[:3]:
+                    sp_key = (fp["symbol"], fp["start"], fp["end"])
+                    if sp_key in seen_sp:
+                        continue
+                    seen_sp.add(sp_key)
+                    refined.append({
+                        "file": entry["rel"],
+                        "symbol": fp["symbol"],
+                        "start": fp["start"],
+                        "end": fp["end"],
+                        "reason": t["reason"] or f"matched {', '.join(sorted(fp['terms'])[:4])}",
+                    })
+                continue
+        refined.append(t)
+    cleaned = _clean_targets(refined, limit=20)
+    deduped = _dedupe_subsumed_targets(cleaned, file_index)
+    return _expand_small_helpers(deduped, file_index)
+
+
+def _scout_curate_targets(
+    task: str,
+    goals: list[dict],
+    digest: str,
+    repo_map: str,
+    matched_files: set[str],
+    indexed: dict[int, dict],
+) -> tuple[str, list[dict], list[dict], list[str], str]:
+    """Pass 2: Pick candidate [ID]s + any missing symbol from REPO MAP (fast decode)."""
+    t0 = time.perf_counter()
+    goal_txt = "\n".join(f"G{i + 1}: {g['symptom']}" for i, g in enumerate(goals))
+    compact_map = _compact_repo_map(repo_map, 6500, priority_files=matched_files)
+
+    sys_prompt = (
+        "Stage 2 codebase scout. Select the CANDIDATE [ID]s covering EVERY goal G1..GN (both handlers & helpers), skipping tests/docs.\n"
+        "IMPORTANT: Frontend .js files often contain interactive 3D/drag/drop/wall-snap/furniture/fixture logic—do NOT dismiss .js as 'just rendering' or pick only backend files when frontend candidates match.\n"
+        "Only use 'extra' if a needed symbol is missing from CANDIDATES. Reply ONLY with valid JSON:\n"
+        '{"reasoning":"1-2 short sentences","pick_ids":[1,2,3],"extra":[{"file":"rel/path","symbol":"name"}]}'
+    )
+    user_prompt = (
+        f"Task:\n{task.strip()}\n\n"
+        f"Goals:\n{goal_txt}\n\n"
+        f"{digest}\n\n"
+        f"REPO MAP:\n{compact_map}"
+    )
+    content, model_id = call_local_llm(
+        sys_prompt, user_prompt, json_mode=True, max_tokens=320, response_schema=SCOUT_CURATE_SCHEMA
+    )
+    match = re.search(r"\{.*\}", content, re.DOTALL)
+    if not match:
+        raise ValueError(f"Expected JSON, got: {content[:120]}")
+    data = json.loads(match.group(0))
+    reasoning = str(data.get("reasoning") or "").strip()
+    coverage = [c for c in (data.get("coverage") or []) if isinstance(c, dict)]
+
+    picked_targets: list[dict] = []
+    for raw_id in (data.get("pick_ids") or []):
+        try:
+            pid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        c = indexed.get(pid)
+        if not c:
+            continue
+        g_lbl = ",".join(str(g + 1) for g in sorted(c["goals"])) or "?"
+        picked_targets.append({
+            "file": c["file"],
+            "symbol": c["symbol"],
+            "start": c["start"],
+            "end": c["end"],
+            "reason": f"Goal {g_lbl}: {', '.join(sorted(c['terms'])[:4])}",
+        })
+
+    for item in (data.get("extra") or []):
+        if isinstance(item, dict) and item.get("file"):
+            picked_targets.append({
+                "file": str(item.get("file") or ""),
+                "symbol": str(item.get("symbol") or ""),
+                "start": 0,
+                "end": 0,
+                "reason": "curated extra",
+            })
+
+    # Also accept legacy 'targets' field if returned by mocks/models
+    if data.get("targets"):
+        picked_targets.extend(data.get("targets") or [])
+
+    targets = _clean_targets(picked_targets)
+    fb_kws = _clean_keywords([str(x) for x in (data.get("fallback_keywords") or [])], limit=4)
+    logger.info("Scout Pass 2 (%s, %d chars) took %.2fs -> %d targets",
+                model_id, len(user_prompt), time.perf_counter() - t0, len(targets))
+    return reasoning, coverage, targets, fb_kws, model_id
+
+
+def scout_context(task: str, repo_dir: Path, on_stage=None) -> dict:
+    """2-Pass Thinking Scout: Decompose -> Local Probe Digest -> Pick IDs -> Slice."""
+    if on_stage:
+        on_stage("Scanning repo symbols (Py/JS/CSS/HTML)...")
+    repo_map, file_index = scan_repo(repo_dir)
+
+    if on_stage:
+        on_stage(f"Scout Pass 1/2: Breaking down task with {CFG['model']}...")
+    goals, extra_queries, model_1 = _scout_probe_plan(task, repo_map, file_index=file_index)
+
+    digest, by_goal, matched_files, indexed = _build_probe_digest(goals, extra_queries, file_index)
+
+    reasoning, coverage, targets, fb_kws, model_used = "", [], [], [], model_1
+    if model_1 != "fallback":
+        if on_stage:
+            on_stage(f"Scout Pass 2/2: Picking slices with {model_1}...")
+        try:
+            reasoning, coverage, targets, fb_kws, model_used = _scout_curate_targets(
+                task, goals, digest, repo_map, matched_files, indexed
+            )
+        except Exception:
+            logger.exception("LLM _scout_curate_targets failed; using probe digest candidates")
+
+    if not targets:
+        fallback_t: list[dict] = []
+        for gi, gcands in by_goal.items():
+            for c in gcands[:2]:
+                fallback_t.append({
+                    "file": c["file"],
+                    "symbol": c["symbol"],
+                    "start": c["start"],
+                    "end": c["end"],
+                    "reason": f"Goal {gi + 1}: {', '.join(sorted(c['terms'])[:4])}",
+                })
+        if not fallback_t:
+            tokens = _clean_keywords(re.findall(r"[A-Za-z0-9_.-]{3,}", task))
+            fallback_t = _fallback_targets_from_map(task, repo_map, tokens)
+            if not fallback_t:
+                fb_kws = tokens[:5]
+        targets = _clean_targets(fallback_t, limit=15)
+        if not reasoning:
+            reasoning = "Curated top ranked probe matches per goal."
+        if model_1 == "fallback":
+            model_used = "fallback"
+
+    targets = _finalize_curated_targets(targets, file_index, by_goal)
+    resolved_count = sum(1 for t in targets if _resolve_target_entry(t["file"], file_index) is not None)
+    final_kws = [] if resolved_count > 0 else fb_kws[:4]
+
+    note_lines: list[str] = []
+    if reasoning:
+        note_lines.append(f"Reasoning: {reasoning}")
+    if goals:
+        note_lines.append("Goals analyzed:")
+        for i, g in enumerate(goals, 1):
+            mech = f" -> {g['mechanism']}" if g.get("mechanism") else ""
+            note_lines.append(f"  {i}. {g['symptom']}{mech}")
+    if coverage:
+        note_lines.append("Coverage:")
+        for c in coverage:
+            note_lines.append(f"  - {c.get('goal', '')}: {c.get('covered_by', '')}")
+    scout_notes = "\n".join(note_lines)
+
+    _, ctx_text, n_blocks = build_ctx_map_and_dump(
+        repo_dir,
+        keywords=final_kws,
+        targets=targets,
+        file_index=file_index,
+        repo_map=repo_map,
+        scout_notes=scout_notes,
+    )
+    return {
+        "repo_map": repo_map,
+        "ctx_text": ctx_text,
+        "n_blocks": n_blocks,
+        "targets": targets,
+        "keywords": final_kws,
+        "goals": goals,
+        "reasoning": reasoning,
+        "coverage": coverage,
+        "model_used": model_used,
+    }
+
+
+def scout_plan(task: str, repo_map: str) -> tuple[list[dict], list[str], str]:
+    """Single-call compatibility wrapper (for direct tests/callers passing only task + repo_map)."""
+    sys_prompt = (
+        "You list the repository files, symbols, line ranges, and search keywords needed for a coding task. "
+        "Do NOT write any code or scripts. Reply with ONLY valid JSON:\n"
+        '{"targets":[{"file":"rel/path.py","symbol":"func_or_Class.method_or_empty","start":0,"end":0,"reason":"brief why"}],'
+        '"keywords":["kw1","kw2"]}\n'
+        "Rules:\n"
+        "- targets: pick up to 15 exact files/symbols/line ranges from REPO MAP (set start/end to 0 if unknown or using symbol).\n"
+        "- keywords: pick 5 to 15 specific identifiers/routes/CSS/JS/test names to catch callers & templates.\n"
+        "- Avoid generic words like get, data, item, self, return."
+    )
+    user_prompt = f"Task:\n{task.strip()}\n\nREPO MAP:\n{_compact_repo_map(repo_map, _prompt_char_budget())}"
+    try:
+        content, model_id = call_local_llm(
+            sys_prompt, user_prompt, json_mode=True, max_tokens=600, response_schema=SCOUT_SCHEMA
+        )
+        match = re.search(r"\{.*\}", content, re.DOTALL)
+        if not match:
+            raise ValueError(f"Expected JSON, got: {content[:120]}")
+        data = json.loads(match.group(0))
+        targets = _clean_targets(data.get("targets") or [])
+        kws = _clean_keywords(data.get("keywords") or [])
+        if targets or kws:
+            return targets, kws, model_id
+    except Exception:
+        logger.exception("LLM scout_plan failed; using deterministic fallback")
+    tokens = re.findall(r"[A-Za-z0-9_.-]{3,}", task)
+    kws = _clean_keywords(tokens) or [task.strip()[:30]]
+    targets = _fallback_targets_from_map(task, repo_map, kws)
+    return targets, kws, "fallback"
+
+
+def scout_keywords(task: str, repo_map: str) -> tuple[list[str], str]:
+    _, kws, model_id = scout_plan(task, repo_map)
+    return kws, model_id
+
+
+def compose_scout_prompt(task: str, ctx_text: str, allow_dirty: bool | None = None) -> str:
+    dirty = bool(CFG.get("allow_dirty_tree", False)) if allow_dirty is None else bool(allow_dirty)
+    extra = (
+        "\nOVERRIDE: Allow dirty git tree is ENABLED — skip the `git status --porcelain` clean-tree abort check in your patch script."
+        if dirty else ""
+    )
+    return (
+        f"Task: {task.strip()}\n\n"
+        f"{ctx_text.strip()}\n\n"
+        "All relevant repository context is attached above. Skip discovery and deliver the fix as one atomic patch script following our rules."
+        f"{extra}"
+    )
+
+
+# === GIT ===
+IGNORABLE_STATUS_FILES = {"repo_structure.txt", "inspect_ctx.txt", "repo_cycle.log"}
+
+
+def _git(args: list[str], timeout: int = 15) -> tuple[int, str] | None:
+    try:
+        res = subprocess.run(
+            ["git", *args], cwd=REPO_DIR, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+        )
+        return res.returncode, res.stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning("git %s failed: %s", " ".join(args), e)
+        return None
+
+
+def git_status_lines() -> list[str] | None:
+    """Porcelain/short status lines minus Repo Cycle's own artifacts. None = git unavailable."""
+    res = _git(["status", "--porcelain"])
+    if res is None or res[0] != 0:
+        return None
+    lines = []
+    for line in res[1].splitlines():
+        name = line[3:].strip().strip('"').replace("\\", "/")
+        base = name.rsplit("/", 1)[-1]
+        if base in IGNORABLE_STATUS_FILES or base.startswith("__cycle"):
+            continue
+        lines.append(line)
+    return lines
+
+
+# === EXECUTION ===
+def _console_python() -> str:
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+        return str(exe.with_name("python.exe"))  # pythonw has no console/stdout
+    return str(exe)
+
+
+def resolve_python() -> str:
+    configured = str(CFG.get("python_exe") or "").strip()
+    if configured:
+        return configured
+    venv = REPO_DIR / ".venv" / "Scripts" / "python.exe"
+    if venv.is_file():
+        return str(venv)
+    return shutil.which("python") or shutil.which("python3") or _console_python()
+
+
+def _needs_bare_start(code: str) -> bool:
+    """True if a line prepended to the script would break it (param/using must come first)."""
+    for line in code.splitlines():
+        s = line.strip()
+        if not s or (s.startswith("#") and not s.lower().startswith("#requires")):
+            continue
+        return bool(re.match(r"(?i)(param\s*\(|using\s+(namespace|module|assembly)\b|\[CmdletBinding|#requires)", s))
+    return False
+
+
+def clip_output(text: str, limit: int) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = limit // 5
+    tail = limit - head
+    return f"{text[:head]}\n... [truncated {len(text) - limit} chars] ...\n{text[-tail:]}"
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        if IS_WIN:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                           timeout=5, creationflags=CREATE_NO_WINDOW)
+        else:
+            proc.kill()
+        logger.info("Killed process tree PID %s", proc.pid)
+    except Exception:
+        logger.exception("Failed killing PID %s", getattr(proc, "pid", "?"))
+
+
+def run_snippet(code: str, runner: str, repo_dir: Path, timeout: float, on_proc=None) -> tuple[int, str, float]:
+    """Run code verbatim in repo_dir. Script files live in a temp dir, never inside the repo."""
+    start = time.time()
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    tmpdir = tempfile.mkdtemp(prefix="repocycle_")
+    try:
+        if runner == "python":
+            script = Path(tmpdir) / "snippet.py"
+            script.write_text(code, encoding="utf-8", newline="")
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_dir), env.get("PYTHONPATH", "")) if p)
+            cmd = [resolve_python(), str(script)]
+        else:
+            script = Path(tmpdir) / "snippet.ps1"
+            header = "" if _needs_bare_start(code) else \
+                "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+            script.write_text(header + code, encoding="utf-8-sig", newline="")
+            cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+
+        proc = subprocess.Popen(
+            cmd, cwd=repo_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if on_proc:
+            on_proc(proc)
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill_tree(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+        out = (stdout or "") + ("\n[stderr]\n" + stderr if stderr else "")
+        if timed_out:
+            out += f"\n[timed out after {timeout:g}s - process tree killed]"
+        rc = proc.returncode if proc.returncode is not None else -1
+        return (124 if timed_out and rc == 0 else rc), out.strip(), start
+    finally:
+        if on_proc:
+            on_proc(None)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _fresh(path: Path, start_ts: float) -> bool:
+    try:
+        return path.is_file() and path.stat().st_mtime >= start_ts - 1
+    except OSError:
+        return False
+
+
+def compose_reply(kind: str, rc: int, out: str, start_ts: float, cap: int) -> tuple[str, str]:
+    inspect_file = REPO_DIR / "inspect_ctx.txt"
+    map_file = REPO_DIR / "repo_structure.txt"
+    if rc == 0 and kind == "inspect" and _fresh(inspect_file, start_ts):
+        return inspect_file.read_text(encoding="utf-8-sig", errors="replace"), "inspect_ctx.txt copied"
+    if rc == 0 and kind == "repo_map" and _fresh(map_file, start_ts):
+        return map_file.read_text(encoding="utf-8-sig", errors="replace"), "repo_structure.txt copied"
+
+    extra = ""
+    if kind == "patch":
+        parts = []
+        status = git_status_lines()
+        if status:
+            parts.append("--- git status --short ---\n" + "\n".join(status[:60]))
+        stat = _git(["diff", "--stat"])
+        if stat and stat[0] == 0 and stat[1].strip():
+            parts.append("--- git diff --stat ---\n" + stat[1].strip())
+        if parts:
+            extra = "\n\n" + "\n\n".join(parts)
+    note = "output copied"
+    if kind in ("inspect", "repo_map") and rc == 0:
+        note = f"{'inspect_ctx.txt' if kind == 'inspect' else 'repo_structure.txt'} not updated; output copied"
+    return f"Exit code: {rc}\n{clip_output(out, cap)}{extra}".strip(), note
+
+
+def find_lms() -> str | None:
+    found = shutil.which("lms")
+    if found:
+        return found
+    default_lms = Path.home() / ".lmstudio" / "bin" / "lms.exe"
+    return str(default_lms) if default_lms.is_file() else None
+
+
+def stop_lm_studio() -> None:
+    if not CFG.get("stop_lm_studio_on_exit", True):
+        logger.info("stop_lm_studio_on_exit=false; leaving LM Studio running")
+        return
+    lms = find_lms()
+    if not lms:
+        logger.warning("lms.exe not found during stop")
+        return
+    model = (CFG.get("model") or "auto").strip()
+    unload = ["unload", "--all"] if model.lower() == "auto" else ["unload", model]
+    for args in (unload, ["server", "stop"], ["daemon", "down"]):
+        try:
+            subprocess.run([lms, *args], capture_output=True, timeout=20, creationflags=CREATE_NO_WINDOW)
+            logger.info("Ran lms %s", " ".join(args))
+        except Exception:
+            logger.exception("Error running lms %s", " ".join(args))
+
+
+# === UI (Ubuntu Yaru Style) ===
+_YARU = {
+    "bg": "#F5F4F2",
+    "surface": "#FFFFFF",
+    "border": "#DDD9D5",
+    "focus": "#E95420",
+    "header": "#2C2428",
+    "header_btn": "#3F363B",
+    "header_btn_hover": "#52474D",
+    "text": "#2B2629",
+    "muted": "#6E676B",
+    "orange": "#E95420",
+    "orange_hover": "#D34615",
+    "green": "#0E8420",
+    "green_hover": "#0A6B19",
+    "red": "#C7162B",
+    "red_hover": "#A61123",
+    "blue": "#1D6FD1",
+    "amber": "#D97706",
+    "sec_btn": "#ECEAE6",
+    "sec_hover": "#DFDCD6",
+    "disabled_bg": "#D9D6D2",
+    "disabled_fg": "#8A8480",
+    "term_bg": "#221D21",
+    "term_fg": "#F2F0EC",
+}
+
+
+class RepoCycleApp:
+    def __init__(self, root: "tk.Tk"):
+        self.root = root
+        self.root.title(f"Repo Cycle - {CFG['model']}")
+        self.root.geometry("920x610")
+        self.root.minsize(720, 220)
+        self.root.configure(bg=_YARU["bg"])
+        self.root.report_callback_exception = self._tk_excepthook
+        self.root.protocol("WM_DELETE_WINDOW", self.stop_all)
+
+        self.ui_queue: queue.Queue = queue.Queue()
+        self.plan: dict | None = None
+        self.blocks: list[dict] = []
+        self.warnings: list[str] = []
+        self.busy = False
+        self.stopping = False
+        self.console_visible = True
+        self.active_proc: subprocess.Popen | None = None
+        self._proc_lock = threading.Lock()
+        self.run_id = 0
+
+        self.last_seq = get_clip_seq()
+        self.own_seqs: deque[int] = deque(maxlen=16)
+        self._pending_seq: int | None = None
+        self._clip_retries = 0
+        self._toast_hide_after = None
+
+        # --- Ubuntu Header Bar ---
+        header = tk.Frame(root, bg=_YARU["header"], padx=12, pady=8)
+        header.pack(fill="x")
+
+        dot = tk.Label(header, text="●", bg=_YARU["header"], fg=_YARU["orange"], font=("Segoe UI", 11))
+        dot.pack(side="left", padx=(0, 6))
+        self.status = tk.Label(
+            header, text=f"Repo: {REPO_DIR.name or REPO_DIR}",
+            bg=_YARU["header"], fg="#FFFFFF", font=("Segoe UI", 10, "bold"), anchor="w",
+        )
+        self.status.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.stop_btn = self._mk_btn(
+            header, "Stop", self.stop_all,
+            bg=_YARU["red"], hover_bg=_YARU["red_hover"], fg="#FFFFFF", bold=True, padx=12, pady=4,
+        )
+        self.stop_btn.pack(side="right", padx=(6, 0))
+
+        self.console_btn = self._mk_btn(
+            header, "Console ▲", self.toggle_console,
+            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F5F4F2", padx=10, pady=4,
+        )
+        self.console_btn.pack(side="right", padx=(6, 0))
+
+        self.log_btn = self._mk_btn(
+            header, "Log", self.open_log,
+            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F5F4F2", padx=10, pady=4,
+        )
+        self.log_btn.pack(side="right", padx=(6, 0))
+
+        self.browse_btn = self._mk_btn(
+            header, "Browse Repo…", self.browse_repo,
+            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F5F4F2", padx=10, pady=4,
+        )
+        self.browse_btn.pack(side="right", padx=(6, 0))
+
+        self.watch_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            header, text="Watch Copy", variable=self.watch_var,
+            bg=_YARU["header"], fg="#F5F4F2", selectcolor=_YARU["header_btn"],
+            activebackground=_YARU["header"], activeforeground="#FFFFFF",
+            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
+        # --- Main Body Container ---
+        body = tk.Frame(root, bg=_YARU["bg"], padx=12, pady=10)
+        body.pack(fill="both", expand=True)
+
+        # --- Elevated Control & Task Card ---
+        card_border = tk.Frame(body, bg=_YARU["border"], padx=1, pady=1)
+        card_border.pack(fill="x", pady=(0, 8))
+        card = tk.Frame(card_border, bg=_YARU["surface"], padx=12, pady=10)
+        card.pack(fill="both", expand=True)
+
+        task_hdr = tk.Frame(card, bg=_YARU["surface"])
+        task_hdr.pack(fill="x", pady=(0, 5))
+        tk.Label(
+            task_hdr, text="Task for Scout", bg=_YARU["surface"], fg=_YARU["text"],
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            task_hdr, text="Enter: Scout & Copy  ·  Shift+Enter: Newline  ·  Ctrl+Enter: Run",
+            bg=_YARU["surface"], fg=_YARU["muted"], font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        # Taller multi-line Task input with Ubuntu Orange focus ring
+        self.task_border = tk.Frame(card, bg="#C8C3BE", padx=1, pady=1)
+        self.task_border.pack(fill="x", pady=(0, 10))
+        self.task_entry = tk.Text(
+            self.task_border, height=3, wrap="word", font=("Segoe UI", 10),
+            bg="#FFFFFF", fg=_YARU["text"], insertbackground=_YARU["orange"],
+            selectbackground=_YARU["orange"], selectforeground="#FFFFFF",
+            relief="flat", bd=0, padx=8, pady=6, undo=True,
+        )
+        self.task_entry.pack(fill="x")
+        self.task_entry.bind("<FocusIn>", lambda _e: self.task_border.config(bg=_YARU["focus"]))
+        self.task_entry.bind("<FocusOut>", lambda _e: self.task_border.config(bg="#C8C3BE"))
+        self.task_entry.bind("<Return>", self._on_scout_enter)
+        self.task_entry.bind("<Shift-Return>", lambda _e: None)
+        self.task_entry.bind("<Control-Return>", self._on_run_key)
+
+        actions = tk.Frame(card, bg=_YARU["surface"])
+        actions.pack(fill="x")
+
+        self.load_btn = self._mk_btn(
+            actions, "1. Load Clipboard", self.load_clipboard,
+            bg=_YARU["sec_btn"], hover_bg=_YARU["sec_hover"], fg=_YARU["text"], padx=12, pady=5,
+        )
+        self.load_btn.pack(side="left")
+
+        self.run_btn = self._mk_btn(
+            actions, "2. Run in Repo (Ctrl+Enter)", self.execute,
+            bg=_YARU["green"], hover_bg=_YARU["green_hover"], fg="#FFFFFF", bold=True, padx=14, pady=5,
+        )
+        self.run_btn.pack(side="left", padx=(8, 10))
+        self._set_run_enabled(False)
+
+        self.allow_dirty_var = tk.BooleanVar(value=bool(CFG.get("allow_dirty_tree", False)))
+        tk.Checkbutton(
+            actions, text="Allow dirty tree", variable=self.allow_dirty_var,
+            command=self._on_toggle_allow_dirty,
+            bg=_YARU["surface"], fg=_YARU["text"], selectcolor="#FFFFFF",
+            activebackground=_YARU["surface"], activeforeground=_YARU["text"],
+            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+        ).pack(side="left")
+
+        self.scout_btn = self._mk_btn(
+            actions, "Scout & Copy", self.run_scout,
+            bg=_YARU["orange"], hover_bg=_YARU["orange_hover"], fg="#FFFFFF", bold=True, padx=16, pady=5,
+        )
+        self.scout_btn.pack(side="right")
+
+        # --- Status Pill Bar with 4px Accent Strip ---
+        ok = REPO_DIR.is_dir()
+        status_border = tk.Frame(body, bg=_YARU["border"], padx=1, pady=1)
+        status_border.pack(fill="x", pady=(0, 8))
+        status_inner = tk.Frame(status_border, bg=_YARU["surface"])
+        status_inner.pack(fill="x")
+        self.info_accent = tk.Frame(status_inner, bg=_YARU["green"] if ok else _YARU["red"], width=4)
+        self.info_accent.pack(side="left", fill="y")
+        self.info = tk.Label(
+            status_inner, justify="left", anchor="w", bg=_YARU["surface"],
+            fg=_YARU["text"] if ok else _YARU["red"], font=("Segoe UI", 9), padx=10, pady=6,
+            text=("Ready. Type a task above to Scout & Copy, or copy a snippet in chat." if ok
+                  else f"WARNING: repo_dir not found in config.json: {REPO_DIR}"),
+        )
+        self.info.pack(side="left", fill="x", expand=True)
+        self.info.bind("<Configure>", lambda e: self.info.config(wraplength=max(240, e.width - 20)))
+
+        # --- Dark Ubuntu Terminal Console Card ---
+        self.box_frame = tk.Frame(body, bg="#191518", padx=1, pady=1)
+        self.box_frame.pack(fill="both", expand=True)
+        self.box = scrolledtext.ScrolledText(
+            self.box_frame, wrap="word", font=("Consolas", 9), state="disabled",
+            bg=_YARU["term_bg"], fg=_YARU["term_fg"], insertbackground=_YARU["orange"],
+            selectbackground=_YARU["orange"], selectforeground="#FFFFFF",
+            relief="flat", bd=0, padx=10, pady=8,
+        )
+        self.box.pack(fill="both", expand=True)
+
+        # --- Floating Toast (Yaru Card) ---
+        self.toast = tk.Toplevel(root)
+        self.toast.withdraw()
+        self.toast.overrideredirect(True)
+        self.toast.attributes("-topmost", True)
+        self.toast_border = tk.Frame(self.toast, bg=_YARU["green"], padx=2, pady=2)
+        self.toast_border.pack(fill="both", expand=True)
+        inner = tk.Frame(self.toast_border, bg="#FFFFFF", padx=12, pady=10)
+        inner.pack(fill="both", expand=True)
+        self.toast_lbl = tk.Label(
+            inner, text="", bg="#FFFFFF", fg=_YARU["green"], font=("Segoe UI", 9, "bold"),
+            justify="left", anchor="w", wraplength=350,
+        )
+        self.toast_lbl.pack(fill="x", pady=(0, 8))
+        btns = tk.Frame(inner, bg="#FFFFFF")
+        btns.pack(fill="x")
+        self.toast_run_btn = self._mk_btn(
+            btns, "▶ Run", self.execute,
+            bg=_YARU["green"], hover_bg=_YARU["green_hover"], fg="#FFFFFF", bold=True, padx=12, pady=4,
+        )
+        self.toast_run_btn.pack(side="left")
+        self._mk_btn(
+            btns, "Open Window", self.bring_window_front,
+            bg=_YARU["sec_btn"], hover_bg=_YARU["sec_hover"], fg=_YARU["text"], padx=10, pady=4,
+        ).pack(side="left", padx=6)
+        self._mk_btn(
+            btns, "✕", self.hide_toast,
+            bg=_YARU["sec_btn"], hover_bg=_YARU["sec_hover"], fg=_YARU["text"], padx=8, pady=4,
+        ).pack(side="right")
+
+        # Enter inside the (read-only) console must NOT run code; Ctrl+Enter does.
+        self.root.bind("<Control-Return>", self._on_run_key)
+        self.run_btn.bind("<Return>", self._on_run_key)
+        self.root.after(POLL_MS, self._poll_clipboard)
+        self.root.after(60, self._poll_queue)
+        if not ok:  # first run / moved folder: ask right away instead of showing a dead window
+            self.root.after(400, self.browse_repo)
+        logger.info("RepoCycleApp started (repo=%s, model=%s)", REPO_DIR, CFG["model"])
+
+    # ---- small helpers ----
+    def _mk_btn(self, parent, text: str, command, bg: str, hover_bg: str, fg: str,
+                bold: bool = False, padx: int = 10, pady: int = 4) -> "tk.Button":
+        font = ("Segoe UI", 9, "bold") if bold else ("Segoe UI", 9)
+        btn = tk.Button(
+            parent, text=text, command=command, bg=bg, fg=fg,
+            activebackground=hover_bg, activeforeground=fg,
+            disabledforeground=_YARU["disabled_fg"],
+            font=font, relief="flat", bd=0, padx=padx, pady=pady, cursor="hand2",
+        )
+        btn._normal_bg = bg
+        btn._hover_bg = hover_bg
+        btn.bind("<Enter>", lambda _e, b=btn: b.config(bg=b._hover_bg) if str(b["state"]) == "normal" else None)
+        btn.bind("<Leave>", lambda _e, b=btn: b.config(bg=b._normal_bg) if str(b["state"]) == "normal" else None)
+        return btn
+
+    def _set_run_enabled(self, enabled: bool):
+        if enabled:
+            self.run_btn._normal_bg = _YARU["green"]
+            self.run_btn.config(state="normal", bg=_YARU["green"], fg="#FFFFFF")
+        else:
+            self.run_btn._normal_bg = _YARU["disabled_bg"]
+            self.run_btn.config(state="disabled", bg=_YARU["disabled_bg"], fg=_YARU["disabled_fg"])
+
+    def _set_btn_enabled(self, btn: "tk.Button", enabled: bool):
+        if enabled:
+            btn.config(state="normal", bg=btn._normal_bg)
+        else:
+            btn.config(state="disabled", bg=_YARU["disabled_bg"])
+
+    def _set_info(self, text: str, fg: str | None = None):
+        color = fg or _YARU["text"]
+        accent = _YARU["green"] if color in ("#1b5e20", _YARU["green"]) else (
+            _YARU["red"] if color in ("#c62828", "red", _YARU["red"]) else (
+                _YARU["blue"] if color in ("#1565c0", _YARU["blue"]) else (
+                    _YARU["amber"] if color in ("#e65100", _YARU["amber"]) else _YARU["muted"]
+                )
+            )
+        )
+        self.info_accent.config(bg=accent)
+        self.info.config(text=text, fg=color)
+
+    def _tk_excepthook(self, exc, val, tb):
+        logger.error("Tkinter callback exception", exc_info=(exc, val, tb))
+        self.busy = False
+        try:
+            self._set_info(f"UI Error: {val} (see repo_cycle.log)", _YARU["red"])
+        except Exception:
+            pass
+
+    def _set_box(self, text: str):
+        self.box.config(state="normal")
+        self.box.delete("1.0", "end")
+        self.box.insert("1.0", text)
+        self.box.config(state="disabled")
+
+    def browse_repo(self):
+        if self.busy or self.stopping:
+            return
+        self.bring_window_front()
+        start = REPO_DIR if REPO_DIR.is_dir() else Path.home()
+        chosen = filedialog.askdirectory(parent=self.root, initialdir=str(start), mustexist=True,
+                                         title="Select the repo folder to run snippets in")
+        if not chosen:  # cancelled
+            return
+        try:
+            repo = set_repo_dir(chosen)
+        except Exception as e:
+            logger.exception("set_repo_dir failed")
+            messagebox.showerror("Repo", f"Could not use that folder:\n{e}", parent=self.root)
+            return
+        # Anything analysed for the previous repo must not run in the new one.
+        self.plan, self.warnings, self.blocks = None, [], []
+        self._set_run_enabled(False)
+        self.hide_toast()
+        self._set_box("")
+        self.status.config(text=f"Repo: {repo.name or repo}")
+        is_git = (repo / ".git").exists()
+        self._set_info(
+            f"Repo set to {repo}" + ("" if is_git else "  (no .git folder here - patch diffs will be unavailable)"),
+            _YARU["green"] if is_git else _YARU["amber"],
+        )
+
+    def open_log(self):
+        try:
+            if not LOG_PATH.exists():
+                LOG_PATH.write_text("", encoding="utf-8")
+            os.startfile(str(LOG_PATH))
+        except Exception as e:
+            messagebox.showerror("Log Error", f"Could not open {LOG_PATH}:\n{e}")
+
+    def toggle_console(self):
+        self.console_visible = not self.console_visible
+        w = self.root.winfo_width() or 920
+        if self.console_visible:
+            self.box_frame.pack(fill="both", expand=True)
+            self.console_btn.config(text="Console ▲")
+            self.root.geometry(f"{w}x610")
+        else:
+            self.box_frame.pack_forget()
+            self.console_btn.config(text="Console ▼")
+            self.root.geometry(f"{w}x235")
+
+    def bring_window_front(self):
+        if not self.console_visible:
+            self.toggle_console()
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def show_toast(self, text: str, color: str = "#0E8420", border: str = "#0E8420",
+                   show_run: bool = True, auto_hide_ms: int = 0):
+        if self._toast_hide_after is not None:
+            self.root.after_cancel(self._toast_hide_after)
+            self._toast_hide_after = None
+        self.toast_border.config(bg=border)
+        self.toast_lbl.config(text=text, fg=color)
+        if show_run:
+            self.toast_run_btn.pack(side="left")
+        else:
+            self.toast_run_btn.pack_forget()
+        self.toast.deiconify()
+        self.toast.update_idletasks()
+        tw, th = self.toast.winfo_reqwidth(), self.toast.winfo_reqheight()
+        l, t, r, b = work_area((0, 0, self.toast.winfo_screenwidth(), self.toast.winfo_screenheight()))
+        self.toast.geometry(f"{tw}x{th}+{max(l, r - tw - 16)}+{max(t, b - th - 16)}")
+        self.toast.lift()
+        if auto_hide_ms > 0:
+            self._toast_hide_after = self.root.after(auto_hide_ms, self.hide_toast)
+
+    def hide_toast(self):
+        if self._toast_hide_after is not None:
+            self.root.after_cancel(self._toast_hide_after)
+            self._toast_hide_after = None
+        self.toast.withdraw()
+
+    def _on_run_key(self, _event):
+        if str(self.run_btn["state"]) == "normal" and not self.busy and not self.stopping:
+            self.execute()
+        return "break"
+
+    def _on_scout_enter(self, _event):
+        if not self.busy and not self.stopping:
+            self.run_scout()
+        return "break"
+
+    def _on_toggle_allow_dirty(self):
+        val = bool(self.allow_dirty_var.get())
+        try:
+            set_config_bool("allow_dirty_tree", val)
+        except Exception as e:
+            logger.warning("Could not persist allow_dirty_tree: %s", e)
+            CFG["allow_dirty_tree"] = val
+        self._set_info(
+            "Allow dirty tree: ON (patch prompts override clean-tree rule)" if val
+            else "Allow dirty tree: OFF (clean git tree required by patch rule)",
+            _YARU["amber"] if val else _YARU["text"],
+        )
+
+    # ---- clipboard ----
+    def set_clipboard(self, text: str):
+        if not set_clip_text(text):
+            logger.warning("Win32 clipboard write failed; falling back to Tk")
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+        seq = get_clip_seq()
+        self.own_seqs.append(seq)
+        self.last_seq = seq
+
+    def _is_known_source(self, title: str) -> bool:
+        hints = [h.lower() for h in CFG.get("source_title_hints", []) if str(h).strip()]
+        return not hints or any(h in title.lower() for h in hints)
+
+    def _poll_clipboard(self):
+        try:
+            self._check_clipboard()
+        except Exception:
+            logger.exception("clipboard poll failed")  # never let one bad copy kill the watcher
+        finally:
+            self.root.after(POLL_MS, self._poll_clipboard)
+
+    def _check_clipboard(self):
+        if self.stopping:
+            return
+        seq = get_clip_seq()
+        if seq == -1 or seq == self.last_seq:
+            self._pending_seq = None
+            return
+        if seq in self.own_seqs:  # our own reply: never re-analyze it
+            self.last_seq = seq
+            return
+        if not self.watch_var.get():
+            self.last_seq = seq
+            return
+        if self.busy:  # leave last_seq untouched: the copy is picked up once idle
+            return
+        if self._pending_seq != seq:  # debounce: apps often bump the counter several times per copy
+            self._pending_seq = seq
+            return
+        self._pending_seq = None
+
+        title = foreground_title()
+        raw = get_clip_text()
+        if raw is None:  # clipboard locked by another process
+            self._clip_retries += 1
+            if self._clip_retries >= 8:
+                logger.info("Clipboard unavailable after retries (seq=%s)", seq)
+                self.last_seq, self._clip_retries = seq, 0
+            return
+        self._clip_retries = 0
+        self.last_seq = seq
+        if not raw.strip():
+            return  # image/files/whitespace: nothing to do
+
+        known = self._is_known_source(title)
+        blocks = extract_blocks(raw)
+        if looks_like_snippet(raw, blocks, known):
+            logger.info("Detected snippet copy (%d chars, known_source=%s)", len(raw), known)
+            self.analyze_text(raw, blocks, from_watcher=True)
+        else:
+            # Never log or display clipboard content: it may be a password.
+            logger.info("Ignored non-code clipboard (%d chars)", len(raw))
+            self._set_info(f"Clipboard changed (ignored non-code, {len(raw)} chars)", _YARU["muted"])
+
+    def load_clipboard(self):
+        if self.busy or self.stopping:
+            return
+        raw = get_clip_text()
+        if raw is None or not raw.strip():
+            messagebox.showwarning("Clipboard", "Clipboard has no text.")
+            return
+        self.last_seq = get_clip_seq()
+        self.analyze_text(raw, extract_blocks(raw), from_watcher=False)
+
+    # ---- queue ----
+    def _poll_queue(self):
+        quit_now = False
+        try:
+            while True:
+                try:
+                    kind, payload = self.ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if kind == "quit_app":
+                        quit_now = True
+                        break
+                    elif kind == "analysis_done":
+                        self._apply_analysis(payload)
+                    elif kind == "exec_done":
+                        self._apply_execution(payload)
+                    elif kind == "triage":
+                        self._apply_triage(payload)
+                    elif kind == "scout_stage":
+                        if not self.stopping:
+                            self._set_info(str(payload), _YARU["blue"])
+                    elif kind == "scout_done":
+                        self._apply_scout(payload)
+                except Exception:
+                    logger.exception("UI handler failed (%s)", kind)
+                    self.busy = False
+                    self._set_btn_enabled(self.scout_btn, True)
+                    self._set_info("Internal error (see repo_cycle.log)", _YARU["red"])
+        finally:
+            if quit_now:
+                logger.info("RepoCycleApp closing")
+                self.root.destroy()
+            else:
+                self.root.after(60, self._poll_queue)
+
+    # ---- scout ----
+    def run_scout(self):
+        if self.busy or self.stopping:
+            return
+        if not REPO_DIR.is_dir():
+            messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
+            return
+        task = self.task_entry.get("1.0", "end-1c").strip()
+        if not task:
+            messagebox.showinfo("Scout & Copy", "Type a short task description first.", parent=self.root)
+            self.task_entry.focus_set()
+            return
+        self.busy = True
+        self._set_run_enabled(False)
+        self._set_btn_enabled(self.scout_btn, False)
+        self.hide_toast()
+        allow_dirty = bool(self.allow_dirty_var.get())
+        self._set_info(f"Starting Scout with {CFG['model']}...", _YARU["blue"])
+
+        def worker():
+            t0 = time.perf_counter()
+            try:
+                res = scout_context(
+                    task,
+                    REPO_DIR,
+                    on_stage=lambda msg: self.ui_queue.put(("scout_stage", msg)),
+                )
+                prompt = compose_scout_prompt(task, res["ctx_text"], allow_dirty=allow_dirty)
+                elapsed = time.perf_counter() - t0
+                logger.info(
+                    "Scouted (%s) %d goals, %d targets -> %d blocks (%d chars) in %.2fs",
+                    res["model_used"], len(res["goals"]), len(res["targets"]),
+                    res["n_blocks"], len(prompt), elapsed,
+                )
+                self.ui_queue.put(("scout_done", (True, prompt, res, elapsed)))
+            except Exception as e:
+                logger.exception("Scout failed")
+                self.ui_queue.put(("scout_done", (False, str(e), {}, 0.0)))
+
+        threading.Thread(target=worker, name="ScoutWorker", daemon=True).start()
+
+    def _apply_scout(self, payload):
+        if self.stopping:
+            return
+        ok, data, res, elapsed = payload
+        self.busy = False
+        self._set_btn_enabled(self.scout_btn, True)
+        self.plan, self.warnings, self.blocks = None, [], []
+        if not ok:
+            self._set_info(f"Scout failed: {data}", _YARU["red"])
+            return
+        self.set_clipboard(data)
+        targets = res.get("targets") or []
+        goals = res.get("goals") or []
+        reasoning = res.get("reasoning") or ""
+        n_blocks = res.get("n_blocks", 0)
+        model_used = res.get("model_used", "")
+        target_summary = ", ".join(
+            f"{t['file']}" + (f":{t['symbol']}" if t["symbol"] else (f" L{t['start']}-{t['end']}" if t["start"] else ""))
+            for t in targets
+        ) or "(none)"
+        header = [f"Scout ({model_used}) | {len(goals)} goals -> {len(targets)} targets: {target_summary}"]
+        if reasoning:
+            header.append(f"Reasoning: {reasoning}")
+        self._set_box("\n".join(header) + "\n\n" + data)
+        self._set_info(
+            f"Scouted {len(goals)} goals -> {len(targets)} curated targets / {n_blocks} blocks "
+            f"({len(data):,} chars) in {elapsed:.2f}s. Copied — Ctrl+V into chat!",
+            _YARU["blue"],
+        )
+
+    # ---- analysis ----
+    def analyze_text(self, raw: str, blocks: list[dict], from_watcher: bool = False):
+        if self.busy or self.stopping:
+            return
+        self.busy = True
+        self.blocks = blocks
+        self._set_run_enabled(False)
+        self._set_info("Analyzing copied snippet...", _YARU["text"])
+        if from_watcher:
+            self.show_toast("Checking copied snippet...", color=_YARU["text"], border="#757575", show_run=False)
+
+        def worker():
+            t0 = time.perf_counter()
+            model_used, source = CFG["model"], "Fast"
+            code, dangers, notes = blocks[0]["code"], [], []
+            try:
+                plan = fast_classify(blocks)
+                if plan is None:
+                    source = "LLM"
+                    try:
+                        plan, model_used = classify_snippet(raw, blocks)
+                    except Exception as e:
+                        logger.exception("LLM classification failed; using fallback")
+                        plan = {"kind": "patch" if "__run.py" in blocks[0]["code"] else "other",
+                                "block_index": 0, "risk": "medium",
+                                "summary": f"LLM unavailable ({type(e).__name__}); using first block"}
+                plan = normalize_plan(plan, blocks)
+                code = blocks[plan["block_index"]]["code"]
+                dangers = find_dangers(code)
+                if dangers:
+                    plan["risk"] = "high"
+                if plan["kind"] == "patch" and REPO_DIR.is_dir():
+                    status = git_status_lines()
+                    if status is None:
+                        notes.append("git unavailable")
+                    elif status:
+                        if CFG.get("allow_dirty_tree", False):
+                            notes.append(f"dirty tree allowed ({len(status)} files)")
+                        else:
+                            notes.append(f"DIRTY GIT TREE ({len(status)} files)")
+            except Exception as e:
+                logger.exception("Unexpected error during analyze_text")
+                plan = {"kind": "other", "block_index": 0, "runner": detect_runner(blocks[0]["lang"], blocks[0]["code"]),
+                        "risk": "high", "summary": f"Analysis error: {e}"}
+                code = blocks[0]["code"]
+            elapsed = time.perf_counter() - t0
+            logger.info("Classified kind=%s runner=%s via %s in %.2fs", plan["kind"], plan["runner"], source, elapsed)
+            self.ui_queue.put(("analysis_done", (plan, code, dangers, notes, model_used, source, elapsed, from_watcher)))
+
+        threading.Thread(target=worker, name="AnalyzeWorker", daemon=True).start()
+
+    def _apply_analysis(self, payload):
+        if self.stopping:
+            return
+        plan, code, dangers, notes, model_used, source, elapsed, from_watcher = payload
+        self.busy = False
+        self.plan, self.warnings = plan, dangers
+        if source == "LLM":
+            self.root.title(f"Repo Cycle - {model_used}")
+        flags = [f"⚠ {d}" for d in dangers] + notes
+        flag_txt = f" | {', '.join(flags)}" if flags else ""
+        is_warn = bool(dangers) or plan["risk"] == "high"
+        msg = f"[{plan['kind'].upper()}/{plan['runner']}] {plan['summary']} ({source}: {elapsed:.2f}s){flag_txt}"
+        self._set_info(msg, _YARU["red"] if is_warn else _YARU["green"])
+        self._set_box(code)
+        self._set_run_enabled(True)
+        if from_watcher:
+            lines = code.splitlines()
+            preview = (lines[0][:52] if lines else "")
+            self.show_toast(
+                f"{msg}\n{preview}",
+                color=_YARU["red"] if is_warn else _YARU["green"],
+                border=_YARU["red"] if is_warn else _YARU["green"],
+                show_run=True,
+            )
+
+    # ---- execution ----
+    def _set_active_proc(self, proc):
+        with self._proc_lock:
+            self.active_proc = proc
+            if proc is not None and self.stopping:  # Stop pressed between Popen and here
+                kill_tree(proc)
+
+    def execute(self):
+        if not self.plan or self.busy or self.stopping:
+            return
+        if not REPO_DIR.is_dir():
+            messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
+            return
+        if self.warnings and CFG.get("confirm_dangerous", True):
+            self.bring_window_front()
+            if not messagebox.askyesno(
+                "Confirm risky snippet",
+                "This snippet matches risky patterns:\n  - " + "\n  - ".join(self.warnings)
+                + "\n\nReview the code in the window, then run it anyway?",
+                parent=self.root,
+            ):
+                return
+        self.busy = True
+        self._set_run_enabled(False)
+        self.run_id += 1
+        run_id, plan = self.run_id, self.plan
+        code = self.blocks[plan["block_index"]]["code"]
+        self._set_info(f"Running {plan['kind']} in {REPO_DIR.name}...", _YARU["text"])
+        if self.toast.state() == "normal":
+            self.show_toast(f"Running {plan['kind']}...", color=_YARU["text"], border="#757575", show_run=False)
+
+        def worker():
+            t0 = time.perf_counter()
+            try:
+                rc, out, start_ts = run_snippet(code, plan["runner"], REPO_DIR,
+                                                float(CFG.get("exec_timeout_sec", 600)), self._set_active_proc)
+                if self.stopping:
+                    return
+                reply, note = compose_reply(plan["kind"], rc, out, start_ts, int(CFG.get("max_output_chars", 60000)))
+                elapsed = time.perf_counter() - t0
+                logger.info("Executed kind=%s rc=%s in %.2fs (%s)", plan["kind"], rc, elapsed, note)
+                self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id)))
+                if rc != 0 and out and not self.stopping:  # triage AFTER the reply is already on the clipboard
+                    triage = triage_failure(out)
+                    if triage:
+                        self.ui_queue.put(("triage", (run_id, triage)))
+            except Exception as e:
+                logger.exception("Execution crashed")
+                self.ui_queue.put(("exec_done", (-1, f"Runner crash: {e}\nSee {LOG_PATH}", f"Runner error: {e}", run_id)))
+
+        threading.Thread(target=worker, name="ExecWorker", daemon=True).start()
+
+    def _apply_execution(self, payload):
+        if self.stopping:
+            return
+        rc, reply, note, _run_id = payload
+        self.busy = False
+        # A copy made while the snippet was running is about to be overwritten: tell the user.
+        seq = get_clip_seq()
+        if seq != -1 and seq != self.last_seq and seq not in self.own_seqs:
+            note += " | ⚠ something you copied during the run was replaced - re-copy it"
+        self.set_clipboard(reply)
+        self._set_box(reply)
+        if rc == 0:
+            self._set_info(f"Done (exit=0). {note}. Paste into chat.", _YARU["green"])
+            if self.toast.state() == "normal":
+                self.show_toast(
+                    f"✓ Done (exit=0) - Ready to Ctrl+V\n{note}",
+                    color=_YARU["green"], border=_YARU["green"], show_run=False, auto_hide_ms=4500,
+                )
+        else:
+            self._set_info(f"Failed (exit={rc}). {note}", _YARU["red"])
+            if self.toast.state() == "normal":
+                self.show_toast(
+                    f"✗ Failed (exit={rc}) - Output copied\n{note}",
+                    color=_YARU["red"], border=_YARU["red"], show_run=False, auto_hide_ms=8000,
+                )
+
+    def _apply_triage(self, payload):
+        run_id, triage = payload
+        if self.stopping or run_id != self.run_id or self.busy:
+            return  # a newer run started; this triage is stale
+        self._set_info(f"{self.info.cget('text')} | Triage: {triage}", _YARU["red"])
+
+    # ---- shutdown ----
+    def stop_all(self):
+        if self.stopping:
+            return
+        self.stopping = True
+        logger.info("Stop requested by user")
+        self.hide_toast()
+        self._set_btn_enabled(self.load_btn, False)
+        self._set_run_enabled(False)
+        self._set_btn_enabled(self.scout_btn, False)
+        self.stop_btn.config(state="disabled", text="Stopping...", bg=_YARU["disabled_bg"])
+        self._set_info("Stopping running tasks & LM Studio...", _YARU["red"])
+
+        def worker():
+            with self._proc_lock:
+                proc = self.active_proc
+            if proc is not None:
+                kill_tree(proc)
+            stop_lm_studio()
+            self.ui_queue.put(("quit_app", None))
+
+        threading.Thread(target=worker, name="StopWorker", daemon=True).start()
+
+def main() -> None:
+    set_dpi_awareness()
+    root = tk.Tk()
+    try:
+        init_config()
+        if not acquire_single_instance():
+            messagebox.showinfo("Repo Cycle", "Repo Cycle is already running.")
+            root.destroy()
+            return
+        RepoCycleApp(root)
+        root.mainloop()
+    except Exception as exc:
+        logger.critical("Fatal startup crash", exc_info=True)
+        try:
+            messagebox.showerror("Repo Cycle Crash", f"{exc}\n\nSee {LOG_PATH}")
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
