@@ -515,5 +515,28 @@ class Enhancements(unittest.TestCase):
         self.assertIn("line1", out)
         self.assertIn("[stderr]", out)
 
+    def test_should_auto_run_inspect(self):
+        orig_flag = r.CFG.get("auto_run_inspects", True)
+        try:
+            r.CFG["auto_run_inspects"] = True
+            inspect_plan = {"kind": "inspect", "runner": "powershell", "risk": "low"}
+            patch_plan = {"kind": "patch", "runner": "powershell", "risk": "medium"}
+
+            safe_ctx = (
+                "python __ctx.py; if ($LASTEXITCODE -eq 0) "
+                "{ Get-Content inspect_ctx.txt -Raw | Set-Clipboard; Remove-Item __ctx.py }"
+            )
+            self.assertTrue(r.should_auto_run_inspect(inspect_plan, safe_ctx, True, True, self.repo))
+            self.assertFalse(r.should_auto_run_inspect(inspect_plan, safe_ctx, False, True, self.repo))  # manual load
+            self.assertFalse(r.should_auto_run_inspect(inspect_plan, safe_ctx, True, False, self.repo))  # unknown app
+            self.assertFalse(r.should_auto_run_inspect(patch_plan, safe_ctx, True, True, self.repo))     # never patches
+            self.assertFalse(r.should_auto_run_inspect(inspect_plan, "Remove-Item app.py", True, True, self.repo))
+            self.assertFalse(r.should_auto_run_inspect(inspect_plan, "curl http://x.com", True, True, self.repo))
+
+            r.CFG["auto_run_inspects"] = False
+            self.assertFalse(r.should_auto_run_inspect(inspect_plan, safe_ctx, True, True, self.repo))
+        finally:
+            r.CFG["auto_run_inspects"] = orig_flag
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

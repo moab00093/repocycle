@@ -81,6 +81,7 @@ DEFAULT_CONFIG: dict = {
     "stop_lm_studio_on_exit": True,  # Stop button / closing the window unloads the model and stops LM Studio
     "allow_dirty_tree": False,       # override clean-tree rule in Scout prompts & patch warnings
     "test_cmd": "",                  # "" = auto-detect (tests/run_all.py, pytest, cargo test, npm test)
+    "auto_run_inspects": True,       # automatically execute safe inspect/repo_map copies from AI Studio
 }
 
 CFG: dict = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -512,6 +513,31 @@ _DANGER_RE = [(label, re.compile(rx, re.IGNORECASE)) for label, rx in DANGER_PAT
 
 def find_dangers(code: str) -> list[str]:
     return [label for label, rx in _DANGER_RE if rx.search(code)]
+
+
+_HARMLESS_CTX_CLEANUP_RE = re.compile(
+    r"(?im)(?:^|[;\n]\s*)Remove-Item\s+(?:-LiteralPath\s+|-Path\s+)?[\"']?(?:\.\\)?__ctx\.py[\"']?(?=\s*(?:[;\r\n}]|$))"
+)
+
+
+def should_auto_run_inspect(
+    plan: dict,
+    code: str,
+    from_watcher: bool,
+    known_source: bool,
+    repo_dir: Path,
+) -> bool:
+    """True only for safe, read-only inspect/repo_map copies coming from a known source."""
+    if not CFG.get("auto_run_inspects", True):
+        return False
+    if not from_watcher or not known_source or not repo_dir.is_dir():
+        return False
+    if plan.get("kind") not in ("inspect", "repo_map"):
+        return False
+    if plan.get("risk") == "high":
+        return False
+    scrubbed = _HARMLESS_CTX_CLEANUP_RE.sub("", code)
+    return len(find_dangers(scrubbed)) == 0
 
 
 # === LLM ===
@@ -2583,6 +2609,15 @@ class RepoCycleApp:
         )
         self.browse_btn.pack(side="right", padx=(6, 0))
 
+        self.auto_inspect_var = tk.BooleanVar(value=bool(CFG.get("auto_run_inspects", True)))
+        tk.Checkbutton(
+            header, text="Auto Inspects", variable=self.auto_inspect_var,
+            command=self._on_toggle_auto_inspect,
+            bg=_YARU["header"], fg="#F5F4F2", selectcolor=_YARU["header_btn"],
+            activebackground=_YARU["header"], activeforeground="#FFFFFF",
+            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
         self.watch_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             header, text="Watch Copy", variable=self.watch_var,
@@ -3026,6 +3061,19 @@ class RepoCycleApp:
             _YARU["amber"] if val else _YARU["text"],
         )
 
+    def _on_toggle_auto_inspect(self):
+        val = bool(self.auto_inspect_var.get())
+        try:
+            set_config_bool("auto_run_inspects", val)
+        except Exception as e:
+            logger.warning("Could not persist auto_run_inspects: %s", e)
+            CFG["auto_run_inspects"] = val
+        self._set_info(
+            "Auto-run Inspects: ON (safe inspect/repo_map copies from AI Studio run automatically)" if val
+            else "Auto-run Inspects: OFF (all snippets wait for Run)",
+            _YARU["blue"] if val else _YARU["muted"],
+        )
+
     # ---- clipboard ----
     def set_clipboard(self, text: str):
         if not set_clip_text(text):
@@ -3085,7 +3133,7 @@ class RepoCycleApp:
         blocks = extract_blocks(raw)
         if looks_like_snippet(raw, blocks, known):
             logger.info("Detected snippet copy (%d chars, known_source=%s)", len(raw), known)
-            self.analyze_text(raw, blocks, from_watcher=True)
+            self.analyze_text(raw, blocks, from_watcher=True, known_source=known)
         else:
             logger.info("Ignored non-code clipboard (%d chars)", len(raw))
             self._set_info(f"Clipboard changed (ignored non-code, {len(raw)} chars)", _YARU["muted"])
@@ -3220,7 +3268,7 @@ class RepoCycleApp:
         )
 
     # ---- analysis ----
-    def analyze_text(self, raw: str, blocks: list[dict], from_watcher: bool = False):
+    def analyze_text(self, raw: str, blocks: list[dict], from_watcher: bool = False, known_source: bool = False):
         if self.busy or self.stopping:
             return
         self._set_busy_controls(True)
@@ -3266,14 +3314,14 @@ class RepoCycleApp:
                 code = blocks[0]["code"]
             elapsed = time.perf_counter() - t0
             logger.info("Classified kind=%s runner=%s via %s in %.2fs", plan["kind"], plan["runner"], source, elapsed)
-            self.ui_queue.put(("analysis_done", (plan, code, dangers, notes, model_used, source, elapsed, from_watcher)))
+            self.ui_queue.put(("analysis_done", (plan, code, dangers, notes, model_used, source, elapsed, from_watcher, known_source)))
 
         threading.Thread(target=worker, name="AnalyzeWorker", daemon=True).start()
 
     def _apply_analysis(self, payload):
         if self.stopping:
             return
-        plan, code, dangers, notes, model_used, source, elapsed, from_watcher = payload
+        plan, code, dangers, notes, model_used, source, elapsed, from_watcher, known_source = payload
         self._set_busy_controls(False)
         self.plan, self.warnings = plan, dangers
         if source == "LLM":
@@ -3289,6 +3337,12 @@ class RepoCycleApp:
             code, code, plan=plan, blocks=list(self.blocks), warnings=list(dangers),
         )
         self._set_run_enabled(True)
+
+        if should_auto_run_inspect(plan, code, from_watcher, known_source, REPO_DIR):
+            logger.info("Auto-running %s (%s)", plan["kind"], plan["runner"])
+            self._launch_execution(code, plan["runner"], plan["kind"], f"auto {plan['kind']}")
+            return
+
         if from_watcher:
             lines = code.splitlines()
             preview = (lines[0][:52] if lines else "")
@@ -3335,14 +3389,14 @@ class RepoCycleApp:
                 reply, note = compose_reply(kind, rc, out, start_ts, int(CFG.get("max_output_chars", 60000)))
                 elapsed = time.perf_counter() - t0
                 logger.info("Executed kind=%s rc=%s in %.2fs (%s)", kind, rc, elapsed, note)
-                self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id, label)))
+                self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id, label, kind)))
                 if rc != 0 and out and not self.stopping:
                     triage = triage_failure(out)
                     if triage:
                         self.ui_queue.put(("triage", (run_id, triage)))
             except Exception as e:
                 logger.exception("Execution crashed")
-                self.ui_queue.put(("exec_done", (-1, f"Runner crash: {e}\nSee {LOG_PATH}", f"Runner error: {e}", run_id, label)))
+                self.ui_queue.put(("exec_done", (-1, f"Runner crash: {e}\nSee {LOG_PATH}", f"Runner error: {e}", run_id, label, kind)))
 
         threading.Thread(target=worker, name="ExecWorker", daemon=True).start()
 
@@ -3386,15 +3440,16 @@ class RepoCycleApp:
     def _apply_execution(self, payload):
         if self.stopping:
             return
-        rc, reply, note, _run_id, label = payload
+        rc, reply, note, _run_id, label, kind = payload
         self._flush_stream_chunks()
         self._streaming_active = False
         self._set_busy_controls(False)
         if self.plan is not None:
             self._set_run_enabled(True)
         seq = get_clip_seq()
-        if seq != -1 and seq != self.last_seq and seq not in self.own_seqs:
-            note += " | ⚠ something you copied during the run was replaced - re-copy it"
+        if not (kind in ("inspect", "repo_map") and rc == 0):
+            if seq != -1 and seq != self.last_seq and seq not in self.own_seqs:
+                note += " | ⚠ something you copied during the run was replaced - re-copy it"
         self.set_clipboard(reply)
         self._set_box(reply)
         self._push_history(f"Reply (exit={rc}): {label[:28]}", reply, reply)
