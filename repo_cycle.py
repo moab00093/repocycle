@@ -71,7 +71,6 @@ DEFAULT_CONFIG: dict = {
     "model": "minicpm5-2b",          # use the exact identifier run.cmd loads; "auto" = first non-embedding model
     "context_length": 32768,
     "eval_batch_size": 512,
-    "no_think_prefill": False,
     "llm_params": {"temperature": 0.7, "top_p": 0.95, "min_p": 0.0, "reasoning_effort": "none"},
     "python_exe": "",                # "" = repo .venv if present, else python from PATH
     "source_title_hints": ["chat"],  # window-title fragments; [] = treat every source as chat
@@ -849,16 +848,16 @@ def call_local_llm(
     system_prompt: str,
     user_prompt: str,
     json_mode: bool = False,
-    max_tokens: int = 300,
+    max_tokens: int | None = None,
     response_schema: dict | None = None,
     timeout: float = 60.0,
 ) -> tuple[str, str]:
     global _CACHED_MODEL_ID
     model_id = resolve_model_id()
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
-    if CFG.get("no_think_prefill", False):
-        messages.append({"role": "assistant", "content": "<think>\n\n</think>\n\n"})
-    payload = {"model": model_id, "messages": messages, "max_tokens": max_tokens, **CFG.get("llm_params", {})}
+    payload = {"model": model_id, "messages": messages, **CFG.get("llm_params", {})}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     if json_mode:
         payload["response_format"] = response_schema or CLASSIFY_SCHEMA
 
@@ -885,6 +884,8 @@ def call_local_llm(
         raise RuntimeError(last_err or "LLM request failed")
 
     text = (data["choices"][0]["message"].get("content") or "")
+    if "<think>" in text:
+        logger.warning("LLM output contained <think> block despite reasoning_effort=%r", CFG.get("llm_params", {}).get("reasoning_effort"))
     return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip(), model_id
 
 
@@ -907,7 +908,7 @@ def triage_failure(output: str) -> str:
     try:
         msg, _ = call_local_llm(
             "Summarize the root cause of this command/test failure in one concise sentence.",
-            output[-2500:], json_mode=False, max_tokens=160,
+            output[-2500:], json_mode=False,
         )
         return msg
     except Exception:
@@ -1721,7 +1722,7 @@ def _scout_probe_plan(
     fallback_goals = _split_task_goals_fallback(task)
     try:
         content, model_id = call_local_llm(
-            sys_prompt, user_prompt, json_mode=True, max_tokens=480, response_schema=SCOUT_PROBE_SCHEMA
+            sys_prompt, user_prompt, json_mode=True, response_schema=SCOUT_PROBE_SCHEMA
         )
         match = re.search(r"\{.*\}", content, re.DOTALL)
         if not match:
@@ -2118,7 +2119,7 @@ def _scout_curate_targets(
         f"REPO MAP:\n{compact_map}"
     )
     content, model_id = call_local_llm(
-        sys_prompt, user_prompt, json_mode=True, max_tokens=320, response_schema=SCOUT_CURATE_SCHEMA
+        sys_prompt, user_prompt, json_mode=True, response_schema=SCOUT_CURATE_SCHEMA
     )
     match = re.search(r"\{.*\}", content, re.DOTALL)
     if not match:
@@ -2271,7 +2272,7 @@ def scout_plan(task: str, repo_map: str) -> tuple[list[dict], list[str], str]:
     user_prompt = f"Task:\n{task.strip()}\n\nREPO MAP:\n{_compact_repo_map(repo_map, _prompt_char_budget())}"
     try:
         content, model_id = call_local_llm(
-            sys_prompt, user_prompt, json_mode=True, max_tokens=600, response_schema=SCOUT_SCHEMA
+            sys_prompt, user_prompt, json_mode=True, response_schema=SCOUT_SCHEMA
         )
         match = re.search(r"\{.*\}", content, re.DOTALL)
         if not match:
