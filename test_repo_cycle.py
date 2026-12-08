@@ -775,5 +775,64 @@ class Enhancements(unittest.TestCase):
             r.CFG["model"] = orig_model
         self.assertEqual(len(attempts), 1)
 
+
+class OfflineAndLLMControls(unittest.TestCase):
+    def test_parse_lms_ps_json_and_scout_availability(self):
+        import repo_cycle as _rc
+
+        raw = json.dumps([
+            {"identifier": "text-embedding-nomic", "modelKey": "nomic-embed"},
+            {"identifier": "minicpm5-2b", "modelKey": "lmstudio-community/MiniCPM5-2B-Q8_0"},
+        ])
+        self.assertEqual(_rc.parse_lms_ps_json(raw, "minicpm5-2b"), ["minicpm5-2b"])
+        self.assertEqual(_rc.parse_lms_ps_json(raw, "auto"), ["minicpm5-2b"])
+        self.assertEqual(_rc.parse_lms_ps_json(raw, "other-model"), [])
+        self.assertEqual(_rc.parse_lms_ps_json("not json", "auto"), [])
+
+        self.assertFalse(_rc.is_scout_available(None))
+        self.assertFalse(_rc.is_scout_available({"lms_path": None, "ready": True}))
+        self.assertFalse(_rc.is_scout_available({"lms_path": "C:/lms.exe", "ready": False}))
+        self.assertTrue(_rc.is_scout_available({"lms_path": "C:/lms.exe", "ready": True}))
+
+    def test_set_llm_param_preserves_config_and_aborts_on_invalid_json(self):
+        import repo_cycle as _rc
+
+        orig_path = _rc.CONFIG_PATH
+        orig_cfg = json.loads(json.dumps(_rc.CFG))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            cfg_file.write_text(
+                json.dumps({"model": "minicpm5-2b", "llm_params": {"temperature": 0.7, "reasoning_effort": "none"}}),
+                encoding="utf-8",
+            )
+            _rc.CONFIG_PATH = cfg_file
+            _rc.CFG = json.loads(cfg_file.read_text(encoding="utf-8"))
+            try:
+                _rc.set_llm_param("reasoning_effort", "high")
+                saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved["model"], "minicpm5-2b")
+                self.assertEqual(saved["llm_params"]["temperature"], 0.7)
+                self.assertEqual(saved["llm_params"]["reasoning_effort"], "high")
+                self.assertEqual(_rc.CFG["llm_params"]["reasoning_effort"], "high")
+
+                cfg_file.write_text("{broken json", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    _rc.set_llm_param("reasoning_effort", "low")
+                self.assertEqual(cfg_file.read_text(encoding="utf-8"), "{broken json")
+            finally:
+                _rc.CONFIG_PATH = orig_path
+                _rc.CFG = orig_cfg
+
+    def test_offline_fallback_plan_picks_patch_block(self):
+        import repo_cycle as _rc
+
+        blocks = [
+            {"lang": "text", "code": "some notes"},
+            {"lang": "python", "code": "print('hi')\n# __run.py"},
+        ]
+        plan = _rc._offline_fallback_plan(blocks)
+        self.assertEqual(plan["block_index"], 1)
+        self.assertEqual(plan["kind"], "patch")
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

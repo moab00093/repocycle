@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from ctypes import wintypes
@@ -27,9 +28,9 @@ from pathlib import Path
 
 try:  # tkinter is missing in headless test environments
     import tkinter as tk
-    from tkinter import filedialog, messagebox, scrolledtext
+    from tkinter import filedialog, messagebox, scrolledtext, ttk
 except ImportError:  # pragma: no cover
-    tk = filedialog = messagebox = scrolledtext = None
+    tk = filedialog = messagebox = scrolledtext = ttk = None
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -157,6 +158,31 @@ def set_config_bool(key: str, value: bool) -> bool:
     CFG[key] = val
     logger.info("%s set to %s", key, val)
     return val
+
+
+REASONING_EFFORT_OPTIONS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+def set_llm_param(key: str, value):
+    """Update a key inside CFG['llm_params'] and persist atomically to config.json."""
+    if CONFIG_PATH.exists():
+        try:
+            existing = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise ValueError(f"config.json could not be parsed and was not modified: {e}") from e
+        if not isinstance(existing, dict):
+            raise ValueError("config.json must contain a JSON object; aborted write")
+        raw_params = existing.get("llm_params")
+    else:
+        raw_params = {}
+    merged = dict(CFG.get("llm_params", {}))
+    if isinstance(raw_params, dict):
+        merged.update(raw_params)
+    merged[key] = value
+    _update_config_atomic({"llm_params": merged})
+    CFG.setdefault("llm_params", {})[key] = value
+    logger.info("llm_params.%s set to %r", key, value)
+    return value
 
 
 def is_known_source_title(title: str, hints: list[str] | None = None) -> bool:
@@ -511,6 +537,28 @@ def fast_classify(blocks: list[dict]) -> dict | None:
         label = "Python snippet" if runner == "python" else "PowerShell command"
         return plan("other", "low", f"Run {label}")
     return None
+
+
+def _offline_fallback_plan(blocks: list[dict]) -> dict:
+    """Deterministic block selection when LLM is offline."""
+    for idx, b in enumerate(blocks):
+        p = fast_classify([b])
+        if p and p["kind"] in ("patch", "inspect", "repo_map"):
+            return {**p, "block_index": idx}
+    for idx, b in enumerate(blocks):
+        if b["lang"] in PY_LANGS or b["lang"] in PS_LANGS:
+            return {
+                "kind": "other", "block_index": idx,
+                "runner": detect_runner(b["lang"], b["code"]),
+                "risk": "medium",
+                "summary": f"Offline mode: selected block {idx + 1}/{len(blocks)}",
+            }
+    return {
+        "kind": "other", "block_index": 0,
+        "runner": detect_runner(blocks[0]["lang"], blocks[0]["code"]),
+        "risk": "medium",
+        "summary": f"Offline mode: using block 1/{len(blocks)}",
+    }
 
 
 # === DANGER CHECKS ===
@@ -2671,19 +2719,209 @@ def find_lms() -> str | None:
     return str(default_lms) if default_lms.is_file() else None
 
 
+def parse_lms_ps_json(raw: str, target_model: str = "auto") -> list[str]:
+    """Return loaded non-embedding model labels matching target_model (or any if 'auto')."""
+    try:
+        items = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    target = (target_model or "auto").strip().lower()
+    loaded: list[str] = []
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        ident = str(m.get("identifier") or "").strip()
+        mkey = str(m.get("modelKey") or "").strip()
+        label = ident or mkey
+        if not label or "embed" in label.lower():
+            continue
+        if target == "auto" or target in (ident.lower(), mkey.lower()) or target in mkey.lower() or target in ident.lower():
+            loaded.append(label)
+    return loaded
+
+
+def is_llm_server_up(timeout: float = 1.5) -> bool:
+    try:
+        with urllib.request.urlopen(base_server_url() + "/v1/models", timeout=timeout) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except Exception:
+        return False
+
+
+def get_llm_status(timeout: float = 1.5) -> dict:
+    """Inspect whether lms.exe is installed, API server is up, and target model is loaded."""
+    lms = find_lms()
+    if not lms:
+        return {"lms_path": None, "server_up": False, "loaded_models": [], "ready": False, "reason": "lms.exe not found"}
+    server_up = is_llm_server_up(timeout=timeout)
+    if not server_up:
+        return {"lms_path": lms, "server_up": False, "loaded_models": [], "ready": False, "reason": "server offline"}
+    loaded: list[str] = []
+    try:
+        res = subprocess.run(
+            [lms, "ps", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode == 0:
+            loaded = parse_lms_ps_json(res.stdout, CFG.get("model", "auto"))
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning("lms ps failed: %s", e)
+    ready = bool(loaded)
+    reason = f"loaded: {loaded[0]}" if ready else "model not loaded"
+    return {"lms_path": lms, "server_up": server_up, "loaded_models": loaded, "ready": ready, "reason": reason}
+
+
+def is_scout_available(status: dict | None) -> bool:
+    return bool(status and status.get("lms_path") and status.get("ready"))
+
+
+def _resolve_load_model_key(lms: str) -> str:
+    configured = str(CFG.get("model") or "minicpm5-2b").strip()
+    if configured and configured.lower() != "auto":
+        return configured
+    try:
+        res = subprocess.run(
+            [lms, "ls", "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode == 0:
+            items = json.loads(res.stdout or "[]")
+            for m in items if isinstance(items, list) else []:
+                if not isinstance(m, dict):
+                    continue
+                if str(m.get("type") or "").lower() == "embedding":
+                    continue
+                key = str(m.get("modelKey") or m.get("path") or "").strip()
+                if key and "embed" not in key.lower():
+                    return key
+    except Exception:
+        pass
+    return "minicpm5-2b"
+
+
+def start_and_load_llm(on_stage=None, is_cancelled=None) -> str:
+    """Start LM Studio daemon + API server if needed, and load the configured model."""
+    global _CACHED_MODEL_ID
+    lms = find_lms()
+    if not lms:
+        raise RuntimeError("LM Studio CLI (lms.exe) not found.")
+
+    def _cancelled() -> bool:
+        return bool(is_cancelled and is_cancelled())
+
+    parsed = urllib.parse.urlparse(CFG.get("llm_url", "http://127.0.0.1:1234/v1/chat/completions"))
+    port = parsed.port or 1234
+    ctx = int(CFG.get("context_length", 32768) or 32768)
+    eval_batch = int(CFG.get("eval_batch_size", 512) or 512)
+    model_key = _resolve_load_model_key(lms)
+    configured = str(CFG.get("model") or model_key).strip()
+    model_id = model_key if configured.lower() == "auto" else configured
+
+    if on_stage:
+        on_stage("Starting LM Studio daemon...")
+    subprocess.run([lms, "daemon", "up"], capture_output=True, timeout=20,
+                   stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+    if _cancelled():
+        raise RuntimeError("Cancelled")
+
+    if not is_llm_server_up(timeout=1.0):
+        if on_stage:
+            on_stage(f"Starting LM Studio server on port {port}...")
+        res = subprocess.run(
+            [lms, "server", "start", "--port", str(port)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or "Failed to start LM Studio server").strip())
+
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if _cancelled():
+                raise RuntimeError("Cancelled")
+            if is_llm_server_up(timeout=1.0):
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(f"LM Studio API did not respond on port {port}.")
+
+    ps = subprocess.run(
+        [lms, "ps", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=5, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+    )
+    if ps.returncode == 0:
+        already = parse_lms_ps_json(ps.stdout, configured)
+        if already:
+            _CACHED_MODEL_ID = None
+            return already[0]
+
+    if on_stage:
+        on_stage(f"Loading {model_key} (ctx={ctx})...")
+    rest_ok = False
+    try:
+        load_url = f"{base_server_url()}/api/v1/models/load"
+        _post_json(
+            load_url,
+            {"model": model_key, "context_length": ctx, "eval_batch_size": eval_batch, "echo_load_config": True},
+            timeout=120.0,
+        )
+        rest_ok = True
+    except Exception as e:
+        logger.info("REST model load unavailable (%s), falling back to lms load", e)
+
+    if not rest_ok:
+        if _cancelled():
+            raise RuntimeError("Cancelled")
+        res = subprocess.run(
+            [lms, "load", model_key, "--gpu", "max", "--context-length", str(ctx),
+             "--parallel", "1", "--identifier", model_id, "-y"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+        )
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"Could not load {model_key}").strip())
+
+    _CACHED_MODEL_ID = None
+    return model_id
+
+
+def unload_llm() -> None:
+    global _CACHED_MODEL_ID
+    lms = find_lms()
+    if not lms:
+        return
+    model = (CFG.get("model") or "auto").strip()
+    args = ["unload", "--all"] if model.lower() == "auto" else ["unload", model]
+    try:
+        subprocess.run([lms, *args], capture_output=True, timeout=20,
+                       stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+        logger.info("Ran lms %s", " ".join(args))
+    except Exception:
+        logger.exception("Error running lms %s", " ".join(args))
+    _CACHED_MODEL_ID = None
+
+
 def stop_lm_studio() -> None:
     if not CFG.get("stop_lm_studio_on_exit", True):
         logger.info("stop_lm_studio_on_exit=false; leaving LM Studio running")
         return
     lms = find_lms()
     if not lms:
-        logger.warning("lms.exe not found during stop")
+        logger.info("lms.exe not found during stop; skipping LM Studio shutdown")
+        return
+    if not is_llm_server_up(timeout=0.5):
+        logger.info("LM Studio server offline during stop; skipping shutdown")
         return
     model = (CFG.get("model") or "auto").strip()
     unload = ["unload", "--all"] if model.lower() == "auto" else ["unload", model]
     for args in (unload, ["server", "stop"], ["daemon", "down"]):
         try:
-            subprocess.run([lms, *args], capture_output=True, timeout=20, creationflags=CREATE_NO_WINDOW)
+            subprocess.run([lms, *args], capture_output=True, timeout=20,
+                           stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
             logger.info("Ran lms %s", " ".join(args))
         except Exception:
             logger.exception("Error running lms %s", " ".join(args))
@@ -2723,9 +2961,9 @@ _YARU = {
 class RepoCycleApp:
     def __init__(self, root: "tk.Tk"):
         self.root = root
-        self.root.title(f"Repo Cycle - {CFG['model']}")
-        self.root.geometry("980x645")
-        self.root.minsize(800, 260)
+        self.root.title("Repo Cycle - Checking LLM...")
+        self.root.geometry("980x675")
+        self.root.minsize(800, 295)
         self.root.configure(bg=_YARU["bg"])
         self.root.report_callback_exception = self._tk_excepthook
         self.root.protocol("WM_DELETE_WINDOW", self.quit_all)
@@ -2750,6 +2988,11 @@ class RepoCycleApp:
         self.history: list[dict] = []
         self.history_idx: int = -1
         self._git_checking = False
+        self.llm_ready = False
+        self.llm_busy = False
+        self._llm_checking = False
+        self._llm_op_id = 0
+        self.llm_status_info: dict = {"lms_path": find_lms(), "server_up": False, "loaded_models": [], "ready": False, "reason": "checking..."}
 
         self.last_seq = get_clip_seq()
         self.own_seqs: deque[int] = deque(maxlen=16)
@@ -2833,12 +3076,49 @@ class RepoCycleApp:
         card = tk.Frame(card_border, bg=_YARU["surface"], padx=12, pady=10)
         card.pack(fill="both", expand=True)
 
+        # --- LLM Control Bar (inside UI) ---
+        llm_bar = tk.Frame(card, bg=_YARU["surface"])
+        llm_bar.pack(fill="x", pady=(0, 8))
+
+        self.llm_dot = tk.Label(llm_bar, text="●", bg=_YARU["surface"], fg=_YARU["muted"], font=("Segoe UI", 10))
+        self.llm_dot.pack(side="left", padx=(0, 5))
+        self.llm_lbl = tk.Label(
+            llm_bar, text="LLM: checking...", bg=_YARU["surface"], fg=_YARU["muted"],
+            font=("Segoe UI", 9, "bold"), anchor="w",
+        )
+        self.llm_lbl.pack(side="left", padx=(0, 10))
+
+        self.llm_btn = self._mk_btn(
+            llm_bar, "Load LLM", self.toggle_llm,
+            bg=_YARU["blue"], hover_bg=_YARU["blue_hover"], fg="#FFFFFF", bold=True, padx=10, pady=3,
+        )
+        self.llm_btn.pack(side="left")
+
+        cur_effort = str(CFG.get("llm_params", {}).get("reasoning_effort", "none") or "none").strip()
+        effort_vals = list(REASONING_EFFORT_OPTIONS)
+        if cur_effort and cur_effort not in effort_vals:
+            effort_vals.append(cur_effort)
+        self.reasoning_var = tk.StringVar(value=cur_effort)
+        self.reasoning_combo = ttk.Combobox(
+            llm_bar, textvariable=self.reasoning_var, values=effort_vals,
+            state="readonly", width=9, font=("Segoe UI", 9),
+        )
+        self.reasoning_combo.pack(side="right")
+        self.reasoning_combo.bind("<<ComboboxSelected>>", self._on_reasoning_change)
+        tk.Label(
+            llm_bar, text="Reasoning:", bg=_YARU["surface"], fg=_YARU["muted"],
+            font=("Segoe UI", 9),
+        ).pack(side="right", padx=(0, 6))
+
+        tk.Frame(card, bg="#E6E3DF", height=1).pack(fill="x", pady=(0, 8))
+
         task_hdr = tk.Frame(card, bg=_YARU["surface"])
         task_hdr.pack(fill="x", pady=(0, 5))
-        tk.Label(
+        self.task_title_lbl = tk.Label(
             task_hdr, text="Task for Scout", bg=_YARU["surface"], fg=_YARU["text"],
             font=("Segoe UI", 9, "bold"),
-        ).pack(side="left")
+        )
+        self.task_title_lbl.pack(side="left")
         tk.Label(
             task_hdr, text="Enter: Scout & Copy  ·  Shift+Enter: Newline  ·  Ctrl+Enter: Run",
             bg=_YARU["surface"], fg=_YARU["muted"], font=("Segoe UI", 8),
@@ -2907,7 +3187,7 @@ class RepoCycleApp:
         self.info = tk.Label(
             status_inner, justify="left", anchor="w", bg=_YARU["surface"],
             fg=_YARU["text"] if ok else _YARU["red"], font=("Segoe UI", 9), padx=10, pady=6,
-            text=("Ready. Type a task above to Scout & Copy, or copy a snippet in AI Studio." if ok
+            text=("Ready. Clipboard Runner & Tests active (checking LLM...)." if ok
                   else f"WARNING: repo_dir not found in config.json: {REPO_DIR}"),
         )
         self.info.pack(side="left", fill="x", expand=True)
@@ -2981,8 +3261,11 @@ class RepoCycleApp:
 
         self.root.bind("<Control-Return>", self._on_run_key)
         self.run_btn.bind("<Return>", self._on_run_key)
+        self._apply_llm_status(self.llm_status_info)
         self.root.after(POLL_MS, self._poll_clipboard)
         self.root.after(60, self._poll_queue)
+        self.root.after(120, self._refresh_llm_status_async)
+        self.root.after(6000, self._schedule_llm_poll)
         self.root.after(250, self._refresh_git_pill_async)
         self.root.after(5000, self._schedule_git_poll)
         if not ok:
@@ -3019,12 +3302,26 @@ class RepoCycleApp:
         else:
             btn.config(state="disabled", bg=_YARU["disabled_bg"])
 
+    def _sync_scout_and_llm_controls(self):
+        lms_ok = bool(self.llm_status_info.get("lms_path"))
+        can_toggle_llm = (not self.busy) and (not self.llm_busy) and (not self.stopping) and lms_ok
+        self._set_btn_enabled(self.llm_btn, can_toggle_llm)
+        if self.llm_ready:
+            self.task_title_lbl.config(text="Task for Scout", fg=_YARU["text"])
+            self.task_entry.config(state="normal", bg="#FFFFFF", fg=_YARU["text"])
+        else:
+            why = "lms.exe not found" if not lms_ok else "load LLM to enable"
+            self.task_title_lbl.config(text=f"Task for Scout (disabled — {why})", fg=_YARU["muted"])
+            self.task_entry.config(state="disabled", bg="#F0EEEB", fg=_YARU["muted"])
+        can_scout = self.llm_ready and (not self.busy) and (not self.llm_busy) and (not self.stopping)
+        self._set_btn_enabled(self.scout_btn, can_scout)
+
     def _set_busy_controls(self, busy: bool):
         self.busy = busy
         self._set_btn_enabled(self.load_btn, not busy)
-        self._set_btn_enabled(self.scout_btn, not busy)
         self._set_btn_enabled(self.test_btn, not busy)
         self._set_btn_enabled(self.browse_btn, not busy)
+        self._sync_scout_and_llm_controls()
         if busy and not self.stopping:
             self.cancel_btn.config(state="normal", bg=_YARU["amber"], fg="#FFFFFF")
         else:
@@ -3063,6 +3360,123 @@ class RepoCycleApp:
         self.box.config(state="disabled")
 
     # ---- git status pill ----
+    # ---- LLM lifecycle & reasoning dropdown ----
+    def _schedule_llm_poll(self):
+        if not self.stopping:
+            if not self.busy and not self.llm_busy:
+                self._refresh_llm_status_async()
+            self.root.after(6000, self._schedule_llm_poll)
+
+    def _refresh_llm_status_async(self):
+        if self.stopping or self._llm_checking or self.llm_busy:
+            return
+        self._llm_checking = True
+
+        def worker():
+            try:
+                st = get_llm_status(timeout=1.2)
+            except Exception:
+                st = {"lms_path": find_lms(), "server_up": False, "loaded_models": [], "ready": False, "reason": "check failed"}
+            self.ui_queue.put(("llm_status", st))
+
+        threading.Thread(target=worker, name="LLMPoll", daemon=True).start()
+
+    def _apply_llm_status(self, status: dict):
+        self._llm_checking = False
+        if self.stopping or self.llm_busy:
+            return
+        self.llm_status_info = status
+        self.llm_ready = is_scout_available(status)
+        lms_ok = bool(status.get("lms_path"))
+        if not lms_ok:
+            self.llm_dot.config(fg=_YARU["muted"])
+            self.llm_lbl.config(text="LLM: lms.exe not found (offline mode)", fg=_YARU["muted"])
+            self.llm_btn._normal_bg = _YARU["blue"]
+            self.llm_btn._hover_bg = _YARU["blue_hover"]
+            self.llm_btn.config(text="Load LLM", fg="#FFFFFF", activebackground=_YARU["blue_hover"], activeforeground="#FFFFFF")
+            self.root.title("Repo Cycle - Offline (no lms.exe)")
+        elif self.llm_ready:
+            loaded_name = (status.get("loaded_models") or [CFG.get("model")])[0]
+            self.llm_dot.config(fg=_YARU["green"])
+            self.llm_lbl.config(text=f"LLM: {loaded_name} (ready)", fg=_YARU["green"])
+            self.llm_btn._normal_bg = _YARU["sec_btn"]
+            self.llm_btn._hover_bg = _YARU["sec_hover"]
+            self.llm_btn.config(text="Unload LLM", fg=_YARU["text"], activebackground=_YARU["sec_hover"], activeforeground=_YARU["text"])
+            self.root.title(f"Repo Cycle - {loaded_name}")
+        else:
+            self.llm_dot.config(fg=_YARU["amber"])
+            self.llm_lbl.config(text=f"LLM: not loaded ({CFG.get('model')})", fg=_YARU["amber"])
+            self.llm_btn._normal_bg = _YARU["blue"]
+            self.llm_btn._hover_bg = _YARU["blue_hover"]
+            self.llm_btn.config(text="Load LLM", fg="#FFFFFF", activebackground=_YARU["blue_hover"], activeforeground="#FFFFFF")
+            self.root.title("Repo Cycle - Offline (LLM not loaded)")
+        self._sync_scout_and_llm_controls()
+
+    def toggle_llm(self):
+        if self.busy or self.llm_busy or self.stopping:
+            return
+        if not find_lms():
+            self._set_info("lms.exe not found — install LM Studio CLI to load models.", _YARU["red"])
+            return
+        self.llm_busy = True
+        self._llm_op_id += 1
+        op_id = self._llm_op_id
+        action = "unload" if self.llm_ready else "load"
+        self.llm_btn.config(text="Unloading..." if action == "unload" else "Loading...")
+        self.llm_dot.config(fg=_YARU["blue"])
+        self.llm_lbl.config(text="LLM: unloading..." if action == "unload" else f"LLM: loading {CFG.get('model')}...", fg=_YARU["blue"])
+        self._sync_scout_and_llm_controls()
+        self._set_info("Unloading LLM..." if action == "unload" else f"Starting LM Studio & loading {CFG.get('model')}...", _YARU["blue"])
+
+        def worker():
+            try:
+                if action == "unload":
+                    unload_llm()
+                    detail = ""
+                else:
+                    detail = start_and_load_llm(
+                        on_stage=lambda msg: self.ui_queue.put(("llm_stage", (op_id, msg))),
+                        is_cancelled=lambda: self.stopping or op_id != self._llm_op_id,
+                    )
+                st = get_llm_status(timeout=1.5)
+                self.ui_queue.put(("llm_op_done", (op_id, action, True, st, detail)))
+            except Exception as e:
+                logger.exception("LLM %s failed", action)
+                st = get_llm_status(timeout=1.0)
+                self.ui_queue.put(("llm_op_done", (op_id, action, False, st, str(e))))
+
+        threading.Thread(target=worker, name="LLMWorker", daemon=True).start()
+
+    def _apply_llm_op_done(self, payload):
+        op_id, action, ok, st, detail = payload
+        if self.stopping or op_id != self._llm_op_id:
+            return
+        self.llm_busy = False
+        self._apply_llm_status(st)
+        if not ok:
+            self._set_info(f"LLM {action} failed: {detail}", _YARU["red"])
+        elif action == "load" and self.llm_ready:
+            self._set_info(f"LLM loaded ({detail}) — Scout & Copy is ready.", _YARU["green"])
+        elif action == "load":
+            self._set_info("LLM did not finish loading — Scout remains disabled.", _YARU["amber"])
+        else:
+            self._set_info("LLM unloaded — Scout disabled; Clipboard Runner & Tests active.", _YARU["muted"])
+
+    def _on_reasoning_change(self, _event=None):
+        val = self.reasoning_var.get().strip()
+        if not val:
+            return
+        prev = str(CFG.get("llm_params", {}).get("reasoning_effort", "none") or "none")
+        try:
+            set_llm_param("reasoning_effort", val)
+        except Exception as e:
+            logger.warning("Could not persist reasoning_effort: %s", e)
+            self.reasoning_var.set(prev)
+            self._set_info(f"Config save aborted: {e}", _YARU["red"])
+            messagebox.showerror("Config Error", f"Could not save reasoning_effort:\n{e}", parent=self.root)
+            return
+        self._set_info(f"Reasoning effort set to '{val}'", _YARU["blue"])
+
     def _schedule_git_poll(self):
         if not self.stopping:
             if not self.busy:
@@ -3200,11 +3614,11 @@ class RepoCycleApp:
         if self.console_visible:
             self.box_frame.pack(fill="both", expand=True)
             self.console_btn.config(text="Console ▲")
-            self.root.geometry(f"{w}x645")
+            self.root.geometry(f"{w}x675")
         else:
             self.box_frame.pack_forget()
             self.console_btn.config(text="Console ▼")
-            self.root.geometry(f"{w}x255")
+            self.root.geometry(f"{w}x295")
 
     def bring_window_front(self):
         if not self.console_visible:
@@ -3245,7 +3659,7 @@ class RepoCycleApp:
         return "break"
 
     def _on_scout_enter(self, _event):
-        if not self.busy and not self.stopping:
+        if self.llm_ready and not self.busy and not self.llm_busy and not self.stopping:
             self.run_scout()
         return "break"
 
@@ -3391,6 +3805,14 @@ class RepoCycleApp:
                             self._set_info(str(msg), _YARU["blue"])
                     elif kind == "scout_done":
                         self._apply_scout(payload)
+                    elif kind == "llm_status":
+                        self._apply_llm_status(payload)
+                    elif kind == "llm_stage":
+                        op_id, msg = payload
+                        if not self.stopping and op_id == self._llm_op_id:
+                            self._set_info(str(msg), _YARU["blue"])
+                    elif kind == "llm_op_done":
+                        self._apply_llm_op_done(payload)
                 except Exception:
                     logger.exception("UI handler failed (%s)", kind)
                     self._streaming_active = False
@@ -3405,7 +3827,10 @@ class RepoCycleApp:
 
     # ---- scout ----
     def run_scout(self):
-        if self.busy or self.stopping:
+        if self.busy or self.llm_busy or self.stopping:
+            return
+        if not self.llm_ready:
+            self._set_info("Scout is disabled until LM Studio is installed and a model is loaded.", _YARU["amber"])
             return
         if not REPO_DIR.is_dir():
             messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
@@ -3490,6 +3915,8 @@ class RepoCycleApp:
         if from_watcher:
             self.show_toast("Checking copied snippet...", color=_YARU["text"], border="#757575", show_run=False)
 
+        llm_allowed = self.llm_ready
+
         def worker():
             t0 = time.perf_counter()
             model_used, source = CFG["model"], "Fast"
@@ -3497,14 +3924,18 @@ class RepoCycleApp:
             try:
                 plan = fast_classify(blocks)
                 if plan is None:
-                    source = "LLM"
-                    try:
-                        plan, model_used = classify_snippet(raw, blocks)
-                    except Exception as e:
-                        logger.exception("LLM classification failed; using fallback")
-                        plan = {"kind": "patch" if "__run.py" in blocks[0]["code"] else "other",
-                                "block_index": 0, "risk": "medium",
-                                "summary": f"LLM unavailable ({type(e).__name__}); using first block"}
+                    if llm_allowed:
+                        source = "LLM"
+                        try:
+                            plan, model_used = classify_snippet(raw, blocks)
+                        except Exception as e:
+                            logger.exception("LLM classification failed; using fallback")
+                            plan = {"kind": "patch" if "__run.py" in blocks[0]["code"] else "other",
+                                    "block_index": 0, "risk": "medium",
+                                    "summary": f"LLM unavailable ({type(e).__name__}); using first block"}
+                    else:
+                        source = "Offline"
+                        plan = _offline_fallback_plan(blocks)
                 plan = normalize_plan(plan, blocks)
                 code = blocks[plan["block_index"]]["code"]
                 dangers = find_dangers(code)
@@ -3573,6 +4004,7 @@ class RepoCycleApp:
                 kill_tree(proc)
 
     def _launch_execution(self, code: str, runner: str, kind: str, label: str):
+        allow_triage = self.llm_ready
         self._set_busy_controls(True)
         self._set_run_enabled(False)
         self.run_id += 1
@@ -3602,7 +4034,7 @@ class RepoCycleApp:
                 elapsed = time.perf_counter() - t0
                 logger.info("Executed kind=%s rc=%s in %.2fs (%s)", kind, rc, elapsed, note)
                 self.ui_queue.put(("exec_done", (rc, reply, f"Exec: {elapsed:.2f}s | {note}", run_id, label, kind)))
-                if rc != 0 and out and not self.stopping:
+                if rc != 0 and out and not self.stopping and allow_triage:
                     triage = triage_failure(out)
                     if triage:
                         self.ui_queue.put(("triage", (run_id, triage)))
