@@ -1,5 +1,7 @@
 """Run with:  python test_repo_cycle.py   (no pytest or tkinter needed)."""
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -454,6 +456,39 @@ class Runner(unittest.TestCase):
         rc, out, _ = r.run_snippet("import sys\nprint('o')\nsys.stderr.write('e')\nsys.exit(3)", "python", self.repo, 20)
         self.assertEqual(rc, 3)
         self.assertIn("[stderr]", out)
+
+    def test_transient_artifacts_are_git_excluded(self):
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+            (repo / "__run.py").write_text("print(1)\n", encoding="utf-8")
+            r.ensure_git_excludes(repo)
+            status = subprocess.run(
+                ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, encoding="utf-8",
+            ).stdout
+            self.assertNotIn("__run.py", status)
+
+    def test_allow_dirty_hides_untracked_from_child_git_status(self):
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, capture_output=True)
+            (repo / "dirty.txt").write_text("x\n", encoding="utf-8")
+            guard = (
+                "import subprocess\n"
+                "if subprocess.check_output(['git', 'status', '--porcelain'], text=True).strip():\n"
+                "    raise SystemExit('ABORT: working tree is not clean')\n"
+                "print('OK')\n"
+            )
+            rc, out, _ = r.run_snippet(guard, "python", repo, 20, allow_dirty=False)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("ABORT", out)
+            rc, out, _ = r.run_snippet(guard, "python", repo, 20, allow_dirty=True)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("OK", out)
 
     def test_stdin_is_closed_so_input_cannot_hang(self):
         rc, out, _ = r.run_snippet("input('x')", "python", self.repo, 20)

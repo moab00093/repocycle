@@ -2402,7 +2402,61 @@ def compose_scout_prompt(
 
 
 # === GIT ===
-IGNORABLE_STATUS_FILES = {"repo_structure.txt", "inspect_ctx.txt", "repo_cycle.log"}
+IGNORABLE_STATUS_FILES = {"repo_structure.txt", "inspect_ctx.txt", "repo_cycle.log", "__run.py", "__ctx.py"}
+GIT_ARTIFACT_EXCLUDES = ("__run.py", "__ctx.py", "repo_structure.txt", "inspect_ctx.txt", "repo_cycle.log")
+
+
+def _git_exclude_path(repo_dir: Path) -> Path | None:
+    """Return the repo's .git/info/exclude path, handling linked worktrees."""
+    dotgit = repo_dir / ".git"
+    if dotgit.is_dir():
+        gitdir = dotgit
+    elif dotgit.is_file():
+        try:
+            raw = dotgit.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return None
+        target = next((ln.split(":", 1)[1].strip() for ln in raw.splitlines()
+                       if ln.lower().startswith("gitdir:")), "")
+        if not target:
+            return None
+        gitdir = Path(target) if Path(target).is_absolute() else (repo_dir / target).resolve()
+    else:
+        return None
+
+    commondir = gitdir / "commondir"
+    if commondir.is_file():
+        try:
+            rel = commondir.read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError:
+            rel = ""
+        if rel:
+            base = Path(rel) if Path(rel).is_absolute() else (gitdir / rel).resolve()
+            gitdir = base
+    return gitdir / "info" / "exclude"
+
+
+def ensure_git_excludes(repo_dir: Path) -> None:
+    """Keep Repo Cycle's transient files out of `git status` seen by snippets."""
+    path = _git_exclude_path(repo_dir)
+    if path is None:
+        return
+    try:
+        existing = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
+        present = {line.strip() for line in existing}
+        missing = [name for name in GIT_ARTIFACT_EXCLUDES if name not in present]
+        if not missing:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as f:
+            if existing and existing[-1].strip():
+                f.write("\n")
+            f.write("# Repo Cycle transient files\n")
+            for name in missing:
+                f.write(f"{name}\n")
+        logger.info("Added %d Repo Cycle artifact(s) to %s", len(missing), path)
+    except OSError as e:
+        logger.warning("Could not update %s: %s", path, e)
 
 
 def _git(args: list[str], timeout: int = 15) -> tuple[int, str] | None:
@@ -2639,10 +2693,20 @@ def run_snippet(
     timeout: float,
     on_proc=None,
     on_output=None,
+    allow_dirty: bool | None = None,
 ) -> tuple[int, str, float]:
     """Run code verbatim in repo_dir with live stdout/stderr streaming. Script files live in a temp dir."""
     start = time.time()
+    ensure_git_excludes(repo_dir)
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+    if allow_dirty is None:
+        allow_dirty = cfg_bool("allow_dirty_tree", False)
+    if allow_dirty:
+        # Let generated clean-tree guards pass: hide untracked files from child `git status`.
+        idx = int(env.get("GIT_CONFIG_COUNT") or 0)
+        env[f"GIT_CONFIG_KEY_{idx}"] = "status.showUntrackedFiles"
+        env[f"GIT_CONFIG_VALUE_{idx}"] = "no"
+        env["GIT_CONFIG_COUNT"] = str(idx + 1)
     tmpdir = tempfile.mkdtemp(prefix="repocycle_")
     try:
         if runner == "python":
@@ -4158,6 +4222,7 @@ class RepoCycleApp:
                 rc, out, start_ts = run_snippet(
                     code, runner, REPO_DIR, float(CFG.get("exec_timeout_sec", 600)),
                     self._set_active_proc, on_output=on_stream,
+                    allow_dirty=bool(self.allow_dirty_var.get()),
                 )
                 if self.stopping or run_id in self._cancelled_exec_ids:
                     return
