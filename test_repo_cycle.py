@@ -273,11 +273,17 @@ class Scout(unittest.TestCase):
             self.assertTrue(loaded["include_header"])
 
             # UI toggles persist and are re-read from disk.
-            for key in ("watch_copy", "include_header", "auto_run_inspects", "allow_dirty_tree"):
+            for key in ("watch_copy", "include_header", "auto_run_inspects", "allow_dirty_tree", "confirm_dangerous"):
                 self.assertFalse(r.set_config_bool(key, False))
                 self.assertFalse(r.load_config()[key])
                 self.assertTrue(r.set_config_bool(key, True))
                 self.assertTrue(r.load_config()[key])
+
+            # Manual config edits sometimes use string/number booleans.
+            r.CFG["confirm_dangerous"] = "false"
+            self.assertFalse(r.cfg_bool("confirm_dangerous", True))
+            r.CFG["confirm_dangerous"] = "1"
+            self.assertTrue(r.cfg_bool("confirm_dangerous", False))
         finally:
             r.CONFIG_PATH = orig_cfg_path
             r.CFG.clear()
@@ -420,6 +426,11 @@ class Danger(unittest.TestCase):
         self.assertIn("dynamic code execution", r.find_dangers("iex $s"))
         self.assertEqual(r.find_dangers("python tests/run_all.py"), [])
         self.assertEqual(r.find_dangers("del x\nprint(1)"), [])  # python `del` statement is fine
+
+    def test_confirmation_gate_honors_setting(self):
+        self.assertTrue(r.needs_danger_confirmation(["file deletion"], True))
+        self.assertFalse(r.needs_danger_confirmation(["file deletion"], False))
+        self.assertFalse(r.needs_danger_confirmation([], True))
 
 
 class Runner(unittest.TestCase):

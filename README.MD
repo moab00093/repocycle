@@ -91,6 +91,7 @@ Instead of manually copying files, running commands, and pasting terminal logs b
 - **Reasoning**: Dropdown in the LLM bar (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`); the choice is saved to `config.json`
 - **Load / Unload LLM**: Start or release the local model directly from the UI (requires `lms.exe`)
 - **Allow dirty tree**: Appends a clean-tree override note to Scout prompts and patch warnings; the toggle is saved to `config.json`
+- **Confirm dangerous**: Asks before running snippets that match risky patterns; uncheck to run them immediately (saved to `config.json`)
 - **AGENTS + Map**: Attach `AGENTS.md` + REPO MAP to the next Scout prompt, then auto-uncheck so follow-ups send code slices only (startup default comes from `include_header` in `config.json`)
 - **Run Tests**: Auto-detects `tests/run_all.py`, `test_repo_cycle.py`, `pytest`, `cargo test`, or `npm test`; set `test_cmd` to override
 - **History ◀ ▶ / Copy Shown**: Step back through recent Scout prompts and run replies, then copy the one you need
@@ -113,7 +114,7 @@ Instead of manually copying files, running commands, and pasting terminal logs b
 | `exec_timeout_sec` / `max_output_chars` | `600` / `60000` | Run timeout and clipboard output cap |
 | `test_cmd` | `""` | `""` = auto-detect; otherwise a shell command |
 | `auto_run_inspects` | `true` | Auto-run allowlisted inspect/repo_map copies |
-| `confirm_dangerous` | `true` | Ask before running snippets that match danger patterns |
+| `confirm_dangerous` | `true` | Ask before running snippets that match danger patterns (toggle in the action bar) |
 | `allow_dirty_tree` | `false` | Override clean-tree checks for Scout/patch |
 | `watch_copy` | `true` | Watch the clipboard for copied snippets (toggle in the header) |
 | `include_header` | `true` | Attach `AGENTS.md` + REPO MAP to Scout prompts (toggle in the action bar) |

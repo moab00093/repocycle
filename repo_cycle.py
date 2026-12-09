@@ -163,6 +163,14 @@ def set_config_bool(key: str, value: bool) -> bool:
     return val
 
 
+def cfg_bool(key: str, default: bool = False) -> bool:
+    """Read a boolean config value, tolerating 0/1 and "true"/"false" strings."""
+    val = CFG.get(key, default)
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
 REASONING_EFFORT_OPTIONS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
@@ -579,6 +587,11 @@ def find_dangers(code: str) -> list[str]:
     return [label for label, rx in _DANGER_RE if rx.search(code)]
 
 
+def needs_danger_confirmation(warnings: list[str], enabled: bool = True) -> bool:
+    """True only when risky patterns were found and confirmation is enabled."""
+    return bool(warnings) and bool(enabled)
+
+
 _PS_REPO_MAP_ALLOW_RE = re.compile(
     r"""^\s*(?:python3?|py)\s+-m\s+scripts\.repo_map"""
     r"""(?:\s*(?:;|\r?\n)\s*if\s*\(\s*\$LASTEXITCODE\s*-eq\s*0\s*\)\s*\{\s*"""
@@ -722,7 +735,7 @@ def should_auto_run_inspect(
     repo_dir: Path,
 ) -> bool:
     """Strict allowlist: auto-run ONLY exact repo_map or AST-verified __ctx.py inspect scripts."""
-    if not CFG.get("auto_run_inspects", True):
+    if not cfg_bool("auto_run_inspects", True):
         return False
     if not from_watcher or not known_source or not repo_dir.is_dir():
         return False
@@ -2370,7 +2383,7 @@ def compose_scout_prompt(
     allow_dirty: bool | None = None,
     include_header: bool = True,
 ) -> str:
-    dirty = bool(CFG.get("allow_dirty_tree", False)) if allow_dirty is None else bool(allow_dirty)
+    dirty = cfg_bool("allow_dirty_tree", False) if allow_dirty is None else bool(allow_dirty)
     extra = (
         "\nOVERRIDE: Allow dirty git tree is ENABLED — skip the `git status --porcelain` clean-tree abort check in your patch script."
         if dirty else ""
@@ -2959,7 +2972,7 @@ def unload_llm() -> None:
 
 
 def stop_lm_studio() -> None:
-    if not CFG.get("stop_lm_studio_on_exit", True):
+    if not cfg_bool("stop_lm_studio_on_exit", True):
         logger.info("stop_lm_studio_on_exit=false; leaving LM Studio running")
         return
     lms = find_lms()
@@ -3102,7 +3115,7 @@ class RepoCycleApp:
         )
         self.browse_btn.pack(side="right", padx=(6, 0))
 
-        self.auto_inspect_var = tk.BooleanVar(value=bool(CFG.get("auto_run_inspects", True)))
+        self.auto_inspect_var = tk.BooleanVar(value=cfg_bool("auto_run_inspects", True))
         tk.Checkbutton(
             header, text="Auto Inspects", variable=self.auto_inspect_var,
             command=self._on_toggle_auto_inspect,
@@ -3111,7 +3124,7 @@ class RepoCycleApp:
             font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="right", padx=(0, 8))
 
-        self.watch_var = tk.BooleanVar(value=bool(CFG.get("watch_copy", True)))
+        self.watch_var = tk.BooleanVar(value=cfg_bool("watch_copy", True))
         tk.Checkbutton(
             header, text="Watch Copy", variable=self.watch_var,
             command=self._on_toggle_watch_copy,
@@ -3215,7 +3228,7 @@ class RepoCycleApp:
         )
         self.test_btn.pack(side="left", padx=(0, 10))
 
-        self.allow_dirty_var = tk.BooleanVar(value=bool(CFG.get("allow_dirty_tree", False)))
+        self.allow_dirty_var = tk.BooleanVar(value=cfg_bool("allow_dirty_tree", False))
         tk.Checkbutton(
             actions, text="Allow dirty tree", variable=self.allow_dirty_var,
             command=self._on_toggle_allow_dirty,
@@ -3224,13 +3237,22 @@ class RepoCycleApp:
             font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="left")
 
+        self.confirm_danger_var = tk.BooleanVar(value=cfg_bool("confirm_dangerous", True))
+        tk.Checkbutton(
+            actions, text="Confirm dangerous", variable=self.confirm_danger_var,
+            command=self._on_toggle_confirm_danger,
+            bg=_YARU["surface"], fg=_YARU["text"], selectcolor="#FFFFFF",
+            activebackground=_YARU["surface"], activeforeground=_YARU["text"],
+            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+        ).pack(side="left", padx=(10, 0))
+
         self.scout_btn = self._mk_btn(
             actions, "Scout & Copy", self.run_scout,
             bg=_YARU["orange"], hover_bg=_YARU["orange_hover"], fg="#FFFFFF", bold=True, padx=16, pady=5,
         )
         self.scout_btn.pack(side="right")
 
-        self.include_header_var = tk.BooleanVar(value=bool(CFG.get("include_header", True)))
+        self.include_header_var = tk.BooleanVar(value=cfg_bool("include_header", True))
         self.include_header_cb = tk.Checkbutton(
             actions, text="AGENTS + Map", variable=self.include_header_var,
             command=self._on_toggle_include_header,
@@ -3651,7 +3673,7 @@ class RepoCycleApp:
             messagebox.showerror("Repo", f"Could not use that folder:\n{e}", parent=self.root)
             return
         self.plan, self.warnings, self.blocks = None, [], []
-        self.include_header_var.set(bool(CFG.get("include_header", True)))
+        self.include_header_var.set(cfg_bool("include_header", True))
         self.history.clear()
         self.history_idx = -1
         self._update_history_bar()
@@ -3736,7 +3758,7 @@ class RepoCycleApp:
             set_config_bool(key, val)
         except Exception as e:
             logger.warning("Could not persist %s: %s", key, e)
-            var.set(bool(CFG.get(key, default)))
+            var.set(cfg_bool(key, default))
             self._set_info(f"Config save aborted: {e}", _YARU["red"])
             messagebox.showerror("Config Error", f"Could not save setting:\n{e}", parent=self.root)
             return None
@@ -3760,6 +3782,16 @@ class RepoCycleApp:
             "Allow dirty tree: ON (patch prompts override clean-tree rule)" if val
             else "Allow dirty tree: OFF (clean git tree required by patch rule)",
             _YARU["amber"] if val else _YARU["text"],
+        )
+
+    def _on_toggle_confirm_danger(self):
+        val = self._save_checkbox_setting("confirm_dangerous", self.confirm_danger_var, True)
+        if val is None:
+            return
+        self._set_info(
+            "Confirm dangerous: ON (risky snippets ask before running)" if val
+            else "Confirm dangerous: OFF (risky snippets run without confirmation)",
+            _YARU["amber"] if val else _YARU["muted"],
         )
 
     def _on_toggle_include_header(self):
@@ -4045,7 +4077,7 @@ class RepoCycleApp:
                     if status is None:
                         notes.append("git unavailable")
                     elif status:
-                        if CFG.get("allow_dirty_tree", False):
+                        if cfg_bool("allow_dirty_tree", False):
                             notes.append(f"dirty tree allowed ({len(status)} files)")
                         else:
                             notes.append(f"DIRTY GIT TREE ({len(status)} files)")
@@ -4150,7 +4182,7 @@ class RepoCycleApp:
         if not REPO_DIR.is_dir():
             messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
             return
-        if self.warnings and CFG.get("confirm_dangerous", True):
+        if needs_danger_confirmation(self.warnings, self.confirm_danger_var.get()):
             self.bring_window_front()
             if not messagebox.askyesno(
                 "Confirm risky snippet",
