@@ -1503,6 +1503,7 @@ def build_ctx_map_and_dump(
     file_index: dict[str, dict] | None = None,
     repo_map: str | None = None,
     scout_notes: str = "",
+    include_header: bool = True,
 ) -> tuple[str, str, int]:
     """Build the repo map and deterministically fetch requested targets/keyword slices.
 
@@ -1577,23 +1578,32 @@ def build_ctx_map_and_dump(
                 total += len(block)
                 dumps.append("### %s L%d-%d\n%s" % (entry["rel"], a, b, block))
 
-    ag = repo_dir / "AGENTS.md"
-    agtxt = ag.read_text(encoding="utf-8-sig", errors="ignore")[:30_000] if ag.exists() else "(no AGENTS.md)"
     manifest_parts = []
     if manifest_lines:
         manifest_parts.append("\n".join(manifest_lines))
     if keys:
         manifest_parts.append(f"Keywords: {keys}")
     manifest_txt = "\n".join(manifest_parts) if manifest_parts else "(none)"
-    notes_section = f"\n\n===== SCOUT REASONING =====\n{scout_notes.strip()}" if scout_notes.strip() else ""
-    out = (
-        "===== AGENTS.md =====\n" + agtxt
-        + "\n\n===== REPO MAP =====\n" + repo_map
-        + notes_section
-        + "\n\n===== NECESSARY CODE LIST =====\n" + manifest_txt
-        + "\n\n===== FETCHED CODE =====\n\n"
-        + "\n\n".join(dumps) + "\n"
-    )
+
+    sections: list[str] = []
+    if include_header:
+        ag = repo_dir / "AGENTS.md"
+        if ag.exists():
+            raw_ag = ag.read_text(encoding="utf-8-sig", errors="ignore")
+            if len(raw_ag) > 30_000:
+                agtxt = raw_ag[:30_000] + f"\n... [AGENTS.md truncated at 30,000/{len(raw_ag):,} chars]"
+            else:
+                agtxt = raw_ag
+        else:
+            agtxt = "(no AGENTS.md)"
+        sections.append("===== AGENTS.md =====\n" + agtxt)
+        sections.append("===== REPO MAP =====\n" + repo_map)
+    if scout_notes.strip():
+        sections.append("===== SCOUT REASONING =====\n" + scout_notes.strip())
+    sections.append("===== NECESSARY CODE LIST =====\n" + manifest_txt)
+    sections.append("===== FETCHED CODE =====\n\n" + "\n\n".join(dumps))
+
+    out = "\n\n".join(sections) + "\n"
     (repo_dir / "inspect_ctx.txt").write_text(out, encoding="utf-8")
     return repo_map, out, len(dumps)
 
@@ -2214,7 +2224,13 @@ def _scout_curate_targets(
     return reasoning, coverage, targets, model_id
 
 
-def scout_context(task: str, repo_dir: Path, on_stage=None, is_cancelled=None) -> dict:
+def scout_context(
+    task: str,
+    repo_dir: Path,
+    on_stage=None,
+    is_cancelled=None,
+    include_header: bool = True,
+) -> dict:
     """2-Pass Thinking Scout: Decompose -> Local Probe Digest -> Pick IDs -> Slice."""
     def _cancelled() -> bool:
         return bool(is_cancelled and is_cancelled())
@@ -2293,6 +2309,7 @@ def scout_context(task: str, repo_dir: Path, on_stage=None, is_cancelled=None) -
         file_index=file_index,
         repo_map=repo_map,
         scout_notes=scout_notes,
+        include_header=include_header,
     )
     return {
         "repo_map": repo_map,
@@ -2304,6 +2321,7 @@ def scout_context(task: str, repo_dir: Path, on_stage=None, is_cancelled=None) -
         "reasoning": reasoning,
         "coverage": coverage,
         "model_used": model_used,
+        "include_header": include_header,
     }
 
 def scout_plan(task: str, repo_map: str) -> tuple[list[dict], list[str], str]:
@@ -2344,16 +2362,26 @@ def scout_keywords(task: str, repo_map: str) -> tuple[list[str], str]:
     return kws, model_id
 
 
-def compose_scout_prompt(task: str, ctx_text: str, allow_dirty: bool | None = None) -> str:
+def compose_scout_prompt(
+    task: str,
+    ctx_text: str,
+    allow_dirty: bool | None = None,
+    include_header: bool = True,
+) -> str:
     dirty = bool(CFG.get("allow_dirty_tree", False)) if allow_dirty is None else bool(allow_dirty)
     extra = (
         "\nOVERRIDE: Allow dirty git tree is ENABLED — skip the `git status --porcelain` clean-tree abort check in your patch script."
         if dirty else ""
     )
+    ctx_note = (
+        "All relevant repository context is attached above."
+        if include_header
+        else "Relevant code slices are attached above (AGENTS.md and REPO MAP omitted as already provided in this chat)."
+    )
     return (
         f"Task: {task.strip()}\n\n"
         f"{ctx_text.strip()}\n\n"
-        "All relevant repository context is attached above. Skip discovery and deliver the fix as one atomic patch script following our rules."
+        f"{ctx_note} Skip discovery and deliver the fix as one atomic patch script following our rules."
         f"{extra}"
     )
 
@@ -3199,6 +3227,16 @@ class RepoCycleApp:
         )
         self.scout_btn.pack(side="right")
 
+        self.include_header_var = tk.BooleanVar(value=True)
+        self.include_header_cb = tk.Checkbutton(
+            actions, text="AGENTS + Map", variable=self.include_header_var,
+            command=self._on_toggle_include_header,
+            bg=_YARU["surface"], fg=_YARU["text"], selectcolor="#FFFFFF",
+            activebackground=_YARU["surface"], activeforeground=_YARU["text"],
+            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+        )
+        self.include_header_cb.pack(side="right", padx=(0, 10))
+
         # --- Status Pill Bar with 4px Accent Strip ---
         ok = REPO_DIR.is_dir()
         status_border = tk.Frame(body, bg=_YARU["border"], padx=1, pady=1)
@@ -3344,6 +3382,7 @@ class RepoCycleApp:
         self._set_btn_enabled(self.load_btn, not busy)
         self._set_btn_enabled(self.test_btn, not busy)
         self._set_btn_enabled(self.browse_btn, not busy)
+        self.include_header_cb.config(state="disabled" if busy else "normal")
         self._sync_scout_and_llm_controls()
         if busy and not self.stopping:
             self.cancel_btn.config(state="normal", bg=_YARU["amber"], fg="#FFFFFF")
@@ -3609,6 +3648,7 @@ class RepoCycleApp:
             messagebox.showerror("Repo", f"Could not use that folder:\n{e}", parent=self.root)
             return
         self.plan, self.warnings, self.blocks = None, [], []
+        self.include_header_var.set(True)
         self.history.clear()
         self.history_idx = -1
         self._update_history_bar()
@@ -3700,6 +3740,14 @@ class RepoCycleApp:
             "Allow dirty tree: ON (patch prompts override clean-tree rule)" if val
             else "Allow dirty tree: OFF (clean git tree required by patch rule)",
             _YARU["amber"] if val else _YARU["text"],
+        )
+
+    def _on_toggle_include_header(self):
+        val = bool(self.include_header_var.get())
+        self._set_info(
+            "AGENTS + Map: ON (next Scout & Copy will attach AGENTS.md & REPO MAP)" if val
+            else "AGENTS + Map: OFF (next Scout & Copy will attach code slices only)",
+            _YARU["blue"] if val else _YARU["muted"],
         )
 
     def _on_toggle_auto_inspect(self):
@@ -3869,6 +3917,7 @@ class RepoCycleApp:
         self._set_run_enabled(False)
         self.hide_toast()
         allow_dirty = bool(self.allow_dirty_var.get())
+        include_header = bool(self.include_header_var.get())
         self._set_info(f"Starting Scout with {CFG['model']}...", _YARU["blue"])
 
         def worker():
@@ -3879,10 +3928,13 @@ class RepoCycleApp:
                     REPO_DIR,
                     on_stage=lambda msg: self.ui_queue.put(("scout_stage", (sid, msg))),
                     is_cancelled=lambda: self.stopping or sid != self.scout_id,
+                    include_header=include_header,
                 )
                 if res.get("cancelled"):
                     return
-                prompt = compose_scout_prompt(task, res["ctx_text"], allow_dirty=allow_dirty)
+                prompt = compose_scout_prompt(
+                    task, res["ctx_text"], allow_dirty=allow_dirty, include_header=include_header,
+                )
                 elapsed = time.perf_counter() - t0
                 logger.info(
                     "Scouted (%s) %d goals, %d targets -> %d blocks (%d chars) in %.2fs",
@@ -3906,6 +3958,12 @@ class RepoCycleApp:
             self._set_info(f"Scout failed: {data}", _YARU["red"])
             return
         self.set_clipboard(data)
+        include_header = bool(res.get("include_header", True))
+        if include_header:
+            self.include_header_var.set(False)
+            hdr_note = "AGENTS+Map attached, auto-unchecked"
+        else:
+            hdr_note = "code only, AGENTS+Map omitted"
         targets = res.get("targets") or []
         goals = res.get("goals") or []
         reasoning = res.get("reasoning") or ""
@@ -3915,7 +3973,7 @@ class RepoCycleApp:
             f"{t['file']}" + (f":{t['symbol']}" if t["symbol"] else (f" L{t['start']}-{t['end']}" if t["start"] else ""))
             for t in targets
         ) or "(none)"
-        header = [f"Scout ({model_used}) | {len(goals)} goals -> {len(targets)} targets: {target_summary}"]
+        header = [f"Scout ({model_used}) | {hdr_note} | {len(goals)} goals -> {len(targets)} targets: {target_summary}"]
         if reasoning:
             header.append(f"Reasoning: {reasoning}")
         display_txt = "\n".join(header) + "\n\n" + data
@@ -3923,7 +3981,7 @@ class RepoCycleApp:
         self._push_history(f"Scout: {task[:34]}", display_txt, data)
         self._set_info(
             f"Scouted {len(goals)} goals -> {len(targets)} curated targets / {n_blocks} blocks "
-            f"({len(data):,} chars) in {elapsed:.2f}s. Copied — Ctrl+V into AI Studio!",
+            f"({len(data):,} chars, {hdr_note}) in {elapsed:.2f}s. Copied — Ctrl+V into AI Studio!",
             _YARU["blue"],
         )
 
