@@ -86,11 +86,12 @@ Instead of manually copying files, running commands, and pasting terminal logs b
 
 - **`Enter`** in Task box: Run **Scout & Copy** (`Shift+Enter` inserts a newline)
 - **`Ctrl+Enter`**: Run the loaded snippet in `repo_dir`
-- **Watch Copy**: Automatically detects copied snippets from matching window titles (`source_title_hints`; fenced code is detected anywhere, but loose/unfenced snippets need a trusted title to avoid false positives)
-- **Auto Inspects**: Auto-runs only safe inspect/repo_map copies from a known AI Studio window (strict allowlist; disable to require **Run** for everything)
+- **Watch Copy**: Automatically detects copied snippets from matching window titles (`source_title_hints`; fenced code is detected anywhere, but loose/unfenced snippets need a trusted title to avoid false positives); the toggle is saved to `config.json`
+- **Auto Inspects**: Auto-runs only safe inspect/repo_map copies from a known AI Studio window (strict allowlist; disable to require **Run** for everything); the toggle is saved to `config.json`
 - **Reasoning**: Dropdown in the LLM bar (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`); the choice is saved to `config.json`
 - **Load / Unload LLM**: Start or release the local model directly from the UI (requires `lms.exe`)
-- **Allow dirty tree**: Appends a clean-tree override note to Scout prompts and patch warnings
+- **Allow dirty tree**: Appends a clean-tree override note to Scout prompts and patch warnings; the toggle is saved to `config.json`
+- **AGENTS + Map**: Attach `AGENTS.md` + REPO MAP to the next Scout prompt, then auto-uncheck so follow-ups send code slices only (startup default comes from `include_header` in `config.json`)
 - **Run Tests**: Auto-detects `tests/run_all.py`, `test_repo_cycle.py`, `pytest`, `cargo test`, or `npm test`; set `test_cmd` to override
 - **History ◀ ▶ / Copy Shown**: Step back through recent Scout prompts and run replies, then copy the one you need
 - **Cancel**: Stops the active run (the app and LLM stay running); failed patches/commands show a red status and toast, with output still copied
@@ -114,6 +115,8 @@ Instead of manually copying files, running commands, and pasting terminal logs b
 | `auto_run_inspects` | `true` | Auto-run allowlisted inspect/repo_map copies |
 | `confirm_dangerous` | `true` | Ask before running snippets that match danger patterns |
 | `allow_dirty_tree` | `false` | Override clean-tree checks for Scout/patch |
+| `watch_copy` | `true` | Watch the clipboard for copied snippets (toggle in the header) |
+| `include_header` | `true` | Attach `AGENTS.md` + REPO MAP to Scout prompts (toggle in the action bar) |
 | `stop_lm_studio_on_exit` | `true` | Unload the model and stop LM Studio on quit |
 
 ---

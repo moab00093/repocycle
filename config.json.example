@@ -19,5 +19,9 @@
     "confirm_dangerous":  true,
     "stop_lm_studio_on_exit":  true,
     "allow_dirty_tree":  false,
+    "watch_copy":  true,
+    "include_header":  true,
+    "test_cmd":  "",
+    "auto_run_inspects":  true,
     "repo_dir":  ""
 }

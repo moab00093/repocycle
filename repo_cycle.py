@@ -81,6 +81,8 @@ DEFAULT_CONFIG: dict = {
     "confirm_dangerous": True,       # ask before running snippets that match DANGER_PATTERNS
     "stop_lm_studio_on_exit": True,  # Stop button / closing the window unloads the model and stops LM Studio
     "allow_dirty_tree": False,       # override clean-tree rule in Scout prompts & patch warnings
+    "watch_copy": True,              # monitor the clipboard for copied snippets
+    "include_header": True,          # attach AGENTS.md + REPO MAP to Scout prompts
     "test_cmd": "",                  # "" = auto-detect (tests/run_all.py, pytest, cargo test, npm test)
     "auto_run_inspects": True,       # automatically execute safe inspect/repo_map copies from AI Studio
 }
@@ -3109,9 +3111,10 @@ class RepoCycleApp:
             font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="right", padx=(0, 8))
 
-        self.watch_var = tk.BooleanVar(value=True)
+        self.watch_var = tk.BooleanVar(value=bool(CFG.get("watch_copy", True)))
         tk.Checkbutton(
             header, text="Watch Copy", variable=self.watch_var,
+            command=self._on_toggle_watch_copy,
             bg=_YARU["header"], fg="#F5F4F2", selectcolor=_YARU["header_btn"],
             activebackground=_YARU["header"], activeforeground="#FFFFFF",
             font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
@@ -3227,7 +3230,7 @@ class RepoCycleApp:
         )
         self.scout_btn.pack(side="right")
 
-        self.include_header_var = tk.BooleanVar(value=True)
+        self.include_header_var = tk.BooleanVar(value=bool(CFG.get("include_header", True)))
         self.include_header_cb = tk.Checkbutton(
             actions, text="AGENTS + Map", variable=self.include_header_var,
             command=self._on_toggle_include_header,
@@ -3648,7 +3651,7 @@ class RepoCycleApp:
             messagebox.showerror("Repo", f"Could not use that folder:\n{e}", parent=self.root)
             return
         self.plan, self.warnings, self.blocks = None, [], []
-        self.include_header_var.set(True)
+        self.include_header_var.set(bool(CFG.get("include_header", True)))
         self.history.clear()
         self.history_idx = -1
         self._update_history_bar()
@@ -3726,15 +3729,32 @@ class RepoCycleApp:
             self.run_scout()
         return "break"
 
-    def _on_toggle_allow_dirty(self):
-        val = bool(self.allow_dirty_var.get())
+    def _save_checkbox_setting(self, key: str, var, default: bool):
+        """Persist a checkbox to config.json. Returns the new value, or None on failure."""
+        val = bool(var.get())
         try:
-            set_config_bool("allow_dirty_tree", val)
+            set_config_bool(key, val)
         except Exception as e:
-            logger.warning("Could not persist allow_dirty_tree: %s", e)
-            self.allow_dirty_var.set(bool(CFG.get("allow_dirty_tree", False)))
+            logger.warning("Could not persist %s: %s", key, e)
+            var.set(bool(CFG.get(key, default)))
             self._set_info(f"Config save aborted: {e}", _YARU["red"])
             messagebox.showerror("Config Error", f"Could not save setting:\n{e}", parent=self.root)
+            return None
+        return val
+
+    def _on_toggle_watch_copy(self):
+        val = self._save_checkbox_setting("watch_copy", self.watch_var, True)
+        if val is None:
+            return
+        self._set_info(
+            "Watch Copy: ON (clipboard snippets are detected and analyzed)" if val
+            else "Watch Copy: OFF (clipboard changes are ignored)",
+            _YARU["blue"] if val else _YARU["muted"],
+        )
+
+    def _on_toggle_allow_dirty(self):
+        val = self._save_checkbox_setting("allow_dirty_tree", self.allow_dirty_var, False)
+        if val is None:
             return
         self._set_info(
             "Allow dirty tree: ON (patch prompts override clean-tree rule)" if val
@@ -3743,7 +3763,9 @@ class RepoCycleApp:
         )
 
     def _on_toggle_include_header(self):
-        val = bool(self.include_header_var.get())
+        val = self._save_checkbox_setting("include_header", self.include_header_var, True)
+        if val is None:
+            return
         self._set_info(
             "AGENTS + Map: ON (next Scout & Copy will attach AGENTS.md & REPO MAP)" if val
             else "AGENTS + Map: OFF (next Scout & Copy will attach code slices only)",
@@ -3751,14 +3773,8 @@ class RepoCycleApp:
         )
 
     def _on_toggle_auto_inspect(self):
-        val = bool(self.auto_inspect_var.get())
-        try:
-            set_config_bool("auto_run_inspects", val)
-        except Exception as e:
-            logger.warning("Could not persist auto_run_inspects: %s", e)
-            self.auto_inspect_var.set(bool(CFG.get("auto_run_inspects", True)))
-            self._set_info(f"Config save aborted: {e}", _YARU["red"])
-            messagebox.showerror("Config Error", f"Could not save setting:\n{e}", parent=self.root)
+        val = self._save_checkbox_setting("auto_run_inspects", self.auto_inspect_var, True)
+        if val is None:
             return
         self._set_info(
             "Auto-run Inspects: ON (safe inspect/repo_map copies from AI Studio run automatically)" if val
@@ -3960,6 +3976,8 @@ class RepoCycleApp:
         self.set_clipboard(data)
         include_header = bool(res.get("include_header", True))
         if include_header:
+            # Session-local auto-uncheck: follow-up prompts omit the header, but
+            # config.json keeps the user's startup default (manual toggles persist).
             self.include_header_var.set(False)
             hdr_note = "AGENTS+Map attached, auto-unchecked"
         else:

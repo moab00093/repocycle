@@ -259,18 +259,29 @@ class Scout(unittest.TestCase):
         finally:
             r.CFG["allow_dirty_tree"] = orig_flag
 
-    def test_allow_dirty_tree_config_persists(self):
+    def test_ui_checkbox_config_roundtrip(self):
         orig_cfg_path = r.CONFIG_PATH
-        orig_flag = r.CFG.get("allow_dirty_tree")
+        orig_cfg = dict(r.CFG)
         try:
-            r.CONFIG_PATH = self.repo / "config.json"
-            self.assertFalse(r.load_config()["allow_dirty_tree"])
-            self.assertTrue(r.set_config_bool("allow_dirty_tree", True))
-            self.assertTrue(r.CFG["allow_dirty_tree"])
-            self.assertTrue(r.load_config()["allow_dirty_tree"])
+            cfg_file = self.repo / "config.json"
+            cfg_file.write_text('{"repo_dir": ""}', encoding="utf-8")
+            r.CONFIG_PATH = cfg_file
+
+            # Missing keys fall back to the documented defaults.
+            loaded = r.load_config()
+            self.assertTrue(loaded["watch_copy"])
+            self.assertTrue(loaded["include_header"])
+
+            # UI toggles persist and are re-read from disk.
+            for key in ("watch_copy", "include_header", "auto_run_inspects", "allow_dirty_tree"):
+                self.assertFalse(r.set_config_bool(key, False))
+                self.assertFalse(r.load_config()[key])
+                self.assertTrue(r.set_config_bool(key, True))
+                self.assertTrue(r.load_config()[key])
         finally:
             r.CONFIG_PATH = orig_cfg_path
-            r.CFG["allow_dirty_tree"] = orig_flag
+            r.CFG.clear()
+            r.CFG.update(orig_cfg)
 
 
 class FenceParsing(unittest.TestCase):
