@@ -1623,6 +1623,25 @@ def build_ctx_map_and_dump(
     return repo_map, out, len(dumps)
 
 
+def generate_repo_map_text(repo_dir: Path, include_agents: bool = True) -> tuple[str, int]:
+    """Scan repo_dir offline (no LLM needed) and return (formatted_text, file_count)."""
+    if not repo_dir.is_dir():
+        raise ValueError(f"repo_dir does not exist: {repo_dir}")
+    repo_map, file_index = scan_repo(repo_dir)
+    sections: list[str] = []
+    if include_agents:
+        ag = repo_dir / "AGENTS.md"
+        if ag.is_file():
+            raw_ag = ag.read_text(encoding="utf-8-sig", errors="ignore")
+            if len(raw_ag) > 30_000:
+                agtxt = raw_ag[:30_000] + f"\n... [AGENTS.md truncated at 30,000/{len(raw_ag):,} chars]"
+            else:
+                agtxt = raw_ag
+            sections.append("===== AGENTS.md =====\n" + redact_secrets(agtxt))
+    sections.append("===== REPO MAP =====\n" + repo_map)
+    return "\n\n".join(sections) + "\n", len(file_index)
+
+
 def _clean_keywords(raw_kws: list[str], limit: int = 28) -> list[str]:
     seen, out = set(), []
     for kw in raw_kws:
@@ -3280,7 +3299,7 @@ class RepoCycleApp:
         self.load_btn.pack(side="left")
 
         self.run_btn = self._mk_btn(
-            actions, "2. Run in Repo (Ctrl+Enter)", self.execute,
+            actions, "2. Run (Ctrl+Enter)", self.execute,
             bg=_YARU["green"], hover_bg=_YARU["green_hover"], fg="#FFFFFF", bold=True, padx=13, pady=5,
         )
         self.run_btn.pack(side="left", padx=(8, 8))
@@ -3301,10 +3320,10 @@ class RepoCycleApp:
             font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="left")
 
-        self.confirm_danger_var = tk.BooleanVar(value=cfg_bool("confirm_dangerous", True))
+        self.auto_confirm_var = tk.BooleanVar(value=not cfg_bool("confirm_dangerous", True))
         tk.Checkbutton(
-            actions, text="Confirm dangerous", variable=self.confirm_danger_var,
-            command=self._on_toggle_confirm_danger,
+            actions, text="Auto-confirm", variable=self.auto_confirm_var,
+            command=self._on_toggle_auto_confirm,
             bg=_YARU["surface"], fg=_YARU["text"], selectcolor="#FFFFFF",
             activebackground=_YARU["surface"], activeforeground=_YARU["text"],
             font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
@@ -3312,9 +3331,15 @@ class RepoCycleApp:
 
         self.scout_btn = self._mk_btn(
             actions, "Scout & Copy", self.run_scout,
-            bg=_YARU["orange"], hover_bg=_YARU["orange_hover"], fg="#FFFFFF", bold=True, padx=16, pady=5,
+            bg=_YARU["orange"], hover_bg=_YARU["orange_hover"], fg="#FFFFFF", bold=True, padx=14, pady=5,
         )
         self.scout_btn.pack(side="right")
+
+        self.repo_map_btn = self._mk_btn(
+            actions, "Repo Map", self.run_repo_map,
+            bg=_YARU["sec_btn"], hover_bg=_YARU["sec_hover"], fg=_YARU["text"], bold=True, padx=11, pady=5,
+        )
+        self.repo_map_btn.pack(side="right", padx=(0, 8))
 
         self.include_header_var = tk.BooleanVar(value=cfg_bool("include_header", True))
         self.include_header_cb = tk.Checkbutton(
@@ -3470,6 +3495,7 @@ class RepoCycleApp:
         self.busy = busy
         self._set_btn_enabled(self.load_btn, not busy)
         self._set_btn_enabled(self.test_btn, not busy)
+        self._set_btn_enabled(self.repo_map_btn, not busy)
         self._set_btn_enabled(self.browse_btn, not busy)
         self.include_header_cb.config(state="disabled" if busy else "normal")
         self._sync_scout_and_llm_controls()
@@ -3848,14 +3874,20 @@ class RepoCycleApp:
             _YARU["amber"] if val else _YARU["text"],
         )
 
-    def _on_toggle_confirm_danger(self):
-        val = self._save_checkbox_setting("confirm_dangerous", self.confirm_danger_var, True)
-        if val is None:
+    def _on_toggle_auto_confirm(self):
+        auto_val = bool(self.auto_confirm_var.get())
+        try:
+            set_config_bool("confirm_dangerous", not auto_val)
+        except Exception as e:
+            logger.warning("Could not persist confirm_dangerous: %s", e)
+            self.auto_confirm_var.set(not cfg_bool("confirm_dangerous", True))
+            self._set_info(f"Config save aborted: {e}", _YARU["red"])
+            messagebox.showerror("Config Error", f"Could not save setting:\n{e}", parent=self.root)
             return
         self._set_info(
-            "Confirm dangerous: ON (risky snippets ask before running)" if val
-            else "Confirm dangerous: OFF (risky snippets run without confirmation)",
-            _YARU["amber"] if val else _YARU["muted"],
+            "Auto-confirm: ON (risky snippets run without confirmation)" if auto_val
+            else "Auto-confirm: OFF (risky snippets ask before running)",
+            _YARU["muted"] if auto_val else _YARU["amber"],
         )
 
     def _on_toggle_include_header(self):
@@ -3988,6 +4020,8 @@ class RepoCycleApp:
                             self._set_info(str(msg), _YARU["blue"])
                     elif kind == "scout_done":
                         self._apply_scout(payload)
+                    elif kind == "repo_map_done":
+                        self._apply_repo_map(payload)
                     elif kind == "llm_status":
                         self._apply_llm_status(payload)
                     elif kind == "llm_stage":
@@ -4097,6 +4131,52 @@ class RepoCycleApp:
             f"Scouted {len(goals)} goals -> {len(targets)} curated targets / {n_blocks} blocks "
             f"({len(data):,} chars, {hdr_note}) in {elapsed:.2f}s. Copied — Ctrl+V into AI Studio!",
             _YARU["blue"],
+        )
+
+    def run_repo_map(self):
+        if self.busy or self.stopping:
+            return
+        if not REPO_DIR.is_dir():
+            messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
+            return
+        self.scout_id += 1
+        sid = self.scout_id
+        self._set_busy_controls(True)
+        self._set_run_enabled(False)
+        self.hide_toast()
+        include_agents = bool(self.include_header_var.get())
+        self._set_info(f"Generating repo map for {REPO_DIR.name or REPO_DIR}...", _YARU["blue"])
+
+        def worker():
+            t0 = time.perf_counter()
+            try:
+                text, n_files = generate_repo_map_text(REPO_DIR, include_agents=include_agents)
+                elapsed = time.perf_counter() - t0
+                logger.info("Generated repo map (%d files, %d chars) in %.2fs", n_files, len(text), elapsed)
+                self.ui_queue.put(("repo_map_done", (sid, True, text, n_files, elapsed)))
+            except Exception as e:
+                logger.exception("Repo map generation failed")
+                self.ui_queue.put(("repo_map_done", (sid, False, str(e), 0, 0.0)))
+
+        threading.Thread(target=worker, name="RepoMapWorker", daemon=True).start()
+
+    def _apply_repo_map(self, payload):
+        sid, ok, data, n_files, elapsed = payload
+        if self.stopping or sid != self.scout_id:
+            return
+        self._set_busy_controls(False)
+        if self.plan is not None:
+            self._set_run_enabled(True)
+        if not ok:
+            self._set_info(f"Repo map failed: {data}", _YARU["red"])
+            return
+        self.set_clipboard(data)
+        self._set_box(data)
+        self._push_history(f"Repo Map ({n_files} files)", data, data)
+        agents_note = " + AGENTS.md" if "===== AGENTS.md =====" in data else ""
+        self._set_info(
+            f"Repo map{agents_note} copied ({n_files} files, {len(data):,} chars) in {elapsed:.2f}s — Ctrl+V into AI Studio!",
+            _YARU["green"],
         )
 
     # ---- analysis ----
@@ -4247,7 +4327,7 @@ class RepoCycleApp:
         if not REPO_DIR.is_dir():
             messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
             return
-        if needs_danger_confirmation(self.warnings, self.confirm_danger_var.get()):
+        if needs_danger_confirmation(self.warnings, not self.auto_confirm_var.get()):
             self.bring_window_front()
             if not messagebox.askyesno(
                 "Confirm risky snippet",
