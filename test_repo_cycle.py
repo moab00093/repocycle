@@ -544,31 +544,14 @@ class Enhancements(unittest.TestCase):
         self.assertIn("--- crash site context ---", reply_fail)
         self.assertIn("crash lines", note_fail)
 
-    def test_detect_test_command_across_ecosystems(self):
-        orig_cmd = r.CFG.get("test_cmd", "")
-        try:
-            r.CFG["test_cmd"] = ""
-            self.assertIsNone(r.detect_test_command(self.repo))
-
-            (self.repo / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
-            self.assertEqual(r.detect_test_command(self.repo), ("cargo test", "powershell", "cargo test"))
-            (self.repo / "Cargo.toml").unlink()
-
-            (self.repo / "package.json").write_text('{"scripts":{"test":"jest"}}', encoding="utf-8")
-            self.assertEqual(r.detect_test_command(self.repo), ("npm test", "powershell", "npm test"))
-            (self.repo / "package.json").unlink()
-
-            (self.repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-            self.assertEqual(r.detect_test_command(self.repo)[1:], ("python", "pytest"))
-
-            (self.repo / "tests").mkdir()
-            (self.repo / "tests" / "run_all.py").write_text("print('ok')\n", encoding="utf-8")
-            self.assertEqual(r.detect_test_command(self.repo)[1:], ("python", "tests/run_all.py"))
-
-            r.CFG["test_cmd"] = "pytest -q"
-            self.assertEqual(r.detect_test_command(self.repo), ("pytest -q", "powershell", "pytest -q"))
-        finally:
-            r.CFG["test_cmd"] = orig_cmd
+    def test_removed_test_runner_and_tray_hooks(self):
+        self.assertNotIn("test_cmd", r.DEFAULT_CONFIG)
+        self.assertFalse(hasattr(r, "detect_test_command"))
+        self.assertFalse(hasattr(r.RepoCycleApp, "run_tests"))
+        self.assertTrue(hasattr(r.RepoCycleApp, "minimize_to_tray"))
+        tray = r._Win32TrayIcon(on_open=lambda: None, on_quit=lambda: None)
+        self.assertFalse(tray.active)
+        tray.stop()
 
     def test_run_snippet_streams_live_output(self):
         chunks = []
