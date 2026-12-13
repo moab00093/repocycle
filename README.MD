@@ -1,8 +1,8 @@
 # Repo Cycle
 
-A lightweight Windows desktop companion for local-repo coding loops with web/chat LLMs.
+A lightweight desktop companion (**Windows, macOS, Linux**) for local-repo coding loops with web/chat LLMs.
 
-> I know what an AI harness is. I was just too lazy to copy-paste between a chat tab and a terminal forty times a day, so I spent a whole day building a tool to do it for me. The math checks out: it will pay for itself in only a few decades of copy-pasting avoided.
+> I know what an AI harness is. I was just too lazy to copy-paste between a chat tab and a terminal forty times a day, so I spent a whole day building a tool to do it for me. The math checks out: it will pay for itself in only a few months of copy-pasting avoided.
 
 Instead of manually copying files, running commands, and pasting terminal logs back and forth, **Repo Cycle** pairs a **local CTX Scout** (powered by a small local LLM) with a **clipboard-driven atomic patch runner**.
 
@@ -17,7 +17,7 @@ Instead of manually copying files, running commands, and pasting terminal logs b
    - Bundles `AGENTS.md`, `REPO MAP`, `SCOUT REASONING`, `NECESSARY CODE LIST`, and `FETCHED CODE` into `inspect_ctx.txt` and copies the prompt to your clipboard.
 2. **Paste & Get an Atomic Patch**
    - Paste the bundled context into your coding LLM and ask for an **atomic patch script** (single script that edits files safely and runs checks/tests).
-3. **Watch, Verify & Run (`Ctrl+Enter`)**
+3. **Watch, Verify & Run (`Ctrl+Enter`, or `Cmd+Enter` on macOS)**
    - Repo Cycle watches your clipboard, detects copied code snippets, classifies them (`repo_map`, `inspect`, `patch`, or `other`), and flags risky patterns (`find_dangers`).
    - **Auto Inspects** runs only strictly allowlisted `repo_map` / AST-verified `inspect` snippets automatically when they come from a known AI Studio window; everything else waits for **Run**.
    - Snippets execute in a **temporary directory** against your repo (leaving no stray runner files behind), with **live streamed output** in the console.
@@ -27,20 +27,20 @@ Instead of manually copying files, running commands, and pasting terminal logs b
 
 ## Requirements
 
-- **Windows 10/11** (for Win32 clipboard & toast UI; pure-logic tests work cross-platform)
-- **Python 3.10+** (`python` and `pythonw` on `PATH`)
+- **Windows 10/11**, **macOS**, or **Linux** (X11 or XWayland; see [Platform notes](#platform-notes))
+- **Python 3.10+** with **tkinter** (Windows: `python` and `pythonw` on `PATH`; macOS/Linux: `python3`)
 - **Git** (optional, used for patch status & diff summaries)
 - **A local LLM with an OpenAI-compatible `/v1/chat/completions` endpoint** (optional but recommended):
-  - Suited out of the box for **LM Studio**: the app finds `lms.exe` on `PATH` or at `%USERPROFILE%\.lmstudio\bin\lms.exe` and can start the daemon/server and load the model from the UI.
+  - Suited out of the box for **LM Studio**: the app finds `lms` (`lms.exe` on Windows) on `PATH` or in `~/.lmstudio/bin/` (`%USERPROFILE%\.lmstudio\bin\` on Windows) and can start the daemon/server and load the model from the UI.
   - **Any other running local LLM server** (Ollama, llama.cpp server, vLLM, etc.) also works.
   - **`minicpm5-2b`** is our choice for the local Scout (fast, low-VRAM, handles structured JSON well).
-- **Offline mode**: without `lms.exe` or a running server, Scout is disabled but the clipboard runner, fast classifier, deterministic block picking, and Run Tests still work.
+- **Offline mode**: without the `lms` CLI or a running server, Scout is disabled but the clipboard runner, fast classifier, deterministic block picking, and Run Tests still work.
 
 ---
 
 ## Setup & Usage
 
-### Option A: With LM Studio (`run.cmd`)
+### Option A: With LM Studio (`run.cmd` / `run.sh`)
 
 1. Install [LM Studio](https://lmstudio.ai/) and download **`minicpm5-2b`** (or set your preferred model key in `config.json`).
 2. Edit `config.json` (or click **Browse Repo…** after launch) to point `repo_dir` to your target repository:
@@ -69,7 +69,12 @@ Instead of manually copying files, running commands, and pasting terminal logs b
    ```cmd
    run.cmd
    ```
-   `run.cmd` now only checks Python and launches the UI. Use **Load LLM** in the app to start the LM Studio daemon/server and load the configured model; **Unload LLM** releases it. The header shows the live LLM status.
+   On macOS/Linux:
+   ```sh
+   chmod +x run.sh run.command   # once
+   ./run.sh                      # macOS: or double-click run.command
+   ```
+   `run.cmd` / `run.sh` only check Python (and tkinter) and launch the UI. Use **Load LLM** in the app to start the LM Studio daemon/server and load the configured model; **Unload LLM** releases it. The header shows the live LLM status.
 
 ### Option B: With Any Other Local LLM Server
 
@@ -77,7 +82,8 @@ Instead of manually copying files, running commands, and pasting terminal logs b
 2. Set `llm_url`, `model` (or `"auto"`), and `"stop_lm_studio_on_exit": false` in `config.json`.
 3. Launch directly:
    ```cmd
-   pythonw repo_cycle.py
+   pythonw repo_cycle.py        # Windows
+   python3 repo_cycle.py         # macOS / Linux
    ```
 
 > If the endpoint rejects `reasoning_effort`, Repo Cycle retries without it, and Scout still works with whatever reasoning the server returns.
@@ -91,7 +97,7 @@ Paste the block below into **System instructions** in Google AI Studio (or the f
 Per-project rules (style, test command, cache-busting, etc.) belong in your repo's `AGENTS.md`, which Scout attaches automatically.
 
 ````markdown
-You are the coding LLM in a loop with "Repo Cycle", a local tool on the user's Windows machine. It runs ONE fenced code block from each of your replies in the repo root (cwd = repo root, Python 3.10+) and pastes the result back ("Exit code: N" + output).
+You are the coding LLM in a loop with "Repo Cycle", a local tool on the user's machine (Windows, macOS or Linux). It runs ONE fenced code block from each of your replies in the repo root (cwd = repo root, Python 3.10+) and pastes the result back ("Exit code: N" + output).
 
 The user's messages contain `Task:` plus sections like AGENTS.md, REPO MAP, SCOUT REASONING, NECESSARY CODE LIST and FETCHED CODE. Code is shown as `N: line`. The `N:` prefixes are NOT part of the file, so never include them in anchors or edits. Everything already pasted in this chat is in your context, so never re-request it. You never see the repo except through what is pasted. Never assume unseen code: every `old` hunk must be copied from text you have actually seen.
 
@@ -172,14 +178,33 @@ print("OK")
 
 ---
 
+## Platform notes
+
+Repo Cycle runs the same everywhere; only the OS plumbing differs.
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Clipboard | native Win32 | `pbcopy` / `pbpaste` (built in) | `xclip`, `xsel` or `wl-clipboard` if installed, else Tk |
+| Detect new copy | clipboard sequence number | polls the clipboard (every 300 ms) | polls the clipboard (every 150 ms) |
+| Trusted-source window title (`source_title_hints`) | native | `osascript`; needs **Accessibility** permission for your terminal/Python | `xdotool` or `xprop` (X11), `swaymsg`, `hyprctl`, `kdotool` |
+| Non-Python snippets | PowerShell | `bash` (or `pwsh` for PowerShell-style snippets if installed) | `bash` (or `pwsh` if installed) |
+| Launcher | `run.cmd` | `run.sh` / `run.command` | `run.sh` |
+
+- **Linux packages:** `python3-tk` (required). Recommended: `xclip` (X11) or `wl-clipboard` (Wayland) so copied replies stay available after you quit, plus `xdotool` for window titles.
+- **macOS Python:** use the python.org installer or `brew install python-tk`. The system Python ships an old Tk that renders badly.
+- **If the window title can't be read** (GNOME on Wayland, no Accessibility permission, no `xdotool`), nothing breaks: sources count as untrusted, so **Auto Inspects** and loose-snippet detection stay off and fenced code waits for **Run** as usual.
+- **Safety extras on Unix:** the danger check also flags `sudo`, `mkfs`, `dd if=`, `chmod -R` / `chown -R`, `launchctl` and `systemctl stop|disable|mask`.
+
+---
+
 ## Shortcuts & UI Tips
 
 - **`Enter`** in Task box: Run **Scout & Copy** (`Shift+Enter` inserts a newline)
-- **`Ctrl+Enter`**: Run the loaded snippet in `repo_dir`
+- **`Ctrl+Enter`** (`Cmd+Enter` also works on macOS): Run the loaded snippet in `repo_dir`
 - **Watch Copy**: Automatically detects copied snippets from matching window titles (`source_title_hints`; fenced code is detected anywhere, but loose/unfenced snippets need a trusted title to avoid false positives); the toggle is saved to `config.json`
 - **Auto Inspects**: Auto-runs only safe inspect/repo_map copies from a known AI Studio window (strict allowlist; disable to require **Run** for everything); the toggle is saved to `config.json`
 - **Reasoning**: Dropdown in the LLM bar (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`); the choice is saved to `config.json`
-- **Load / Unload LLM**: Start or release the local model directly from the UI (requires `lms.exe`)
+- **Load / Unload LLM**: Start or release the local model directly from the UI (requires the `lms` CLI)
 - **Allow dirty tree**: Appends a clean-tree override note to Scout prompts and patch warnings, and hides untracked files from `git status` inside patch scripts; the toggle is saved to `config.json`
 - **Confirm dangerous**: Asks before running snippets that match risky patterns; uncheck to run them immediately (saved to `config.json`)
 - **AGENTS + Map**: Attach `AGENTS.md` + REPO MAP to the next Scout prompt, then auto-uncheck so follow-ups send code slices only (startup default comes from `include_header` in `config.json`)
@@ -199,8 +224,8 @@ print("OK")
 | `model` | `minicpm5-2b` | Model key; `"auto"` picks the first non-embedding loaded model |
 | `context_length` / `eval_batch_size` | `32768` / `512` | Passed to LM Studio when loading |
 | `llm_params` | see sample | Sampling params + `reasoning_effort` |
-| `python_exe` | `""` | `""` = repo `.venv` if present, else `python` from `PATH` |
-| `source_title_hints` | `["chat"]` | Window-title fragments treated as trusted AI Studio sources; empty list disables loose-snippet detection and Auto Inspects |
+| `python_exe` | `""` | `""` = repo `.venv` if present, else `python` (`python3` on macOS/Linux) from `PATH` |
+| `source_title_hints` | `["chat"]` | Window-title fragments treated as trusted AI Studio sources; empty list disables loose-snippet detection and Auto Inspects. Needs window-title access; see [Platform notes](#platform-notes) |
 | `exec_timeout_sec` / `max_output_chars` | `600` / `60000` | Run timeout and clipboard output cap |
 | `test_cmd` | `""` | `""` = auto-detect; otherwise a shell command |
 | `auto_run_inspects` | `true` | Auto-run allowlisted inspect/repo_map copies |

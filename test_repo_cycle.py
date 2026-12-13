@@ -544,14 +544,31 @@ class Enhancements(unittest.TestCase):
         self.assertIn("--- crash site context ---", reply_fail)
         self.assertIn("crash lines", note_fail)
 
-    def test_removed_test_runner_and_tray_hooks(self):
-        self.assertNotIn("test_cmd", r.DEFAULT_CONFIG)
-        self.assertFalse(hasattr(r, "detect_test_command"))
-        self.assertFalse(hasattr(r.RepoCycleApp, "run_tests"))
-        self.assertTrue(hasattr(r.RepoCycleApp, "minimize_to_tray"))
-        tray = r._Win32TrayIcon(on_open=lambda: None, on_quit=lambda: None)
-        self.assertFalse(tray.active)
-        tray.stop()
+    def test_detect_test_command_across_ecosystems(self):
+        orig_cmd = r.CFG.get("test_cmd", "")
+        try:
+            r.CFG["test_cmd"] = ""
+            self.assertIsNone(r.detect_test_command(self.repo))
+
+            (self.repo / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+            self.assertEqual(r.detect_test_command(self.repo), ("cargo test", "powershell", "cargo test"))
+            (self.repo / "Cargo.toml").unlink()
+
+            (self.repo / "package.json").write_text('{"scripts":{"test":"jest"}}', encoding="utf-8")
+            self.assertEqual(r.detect_test_command(self.repo), ("npm test", "powershell", "npm test"))
+            (self.repo / "package.json").unlink()
+
+            (self.repo / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            self.assertEqual(r.detect_test_command(self.repo)[1:], ("python", "pytest"))
+
+            (self.repo / "tests").mkdir()
+            (self.repo / "tests" / "run_all.py").write_text("print('ok')\n", encoding="utf-8")
+            self.assertEqual(r.detect_test_command(self.repo)[1:], ("python", "tests/run_all.py"))
+
+            r.CFG["test_cmd"] = "pytest -q"
+            self.assertEqual(r.detect_test_command(self.repo), ("pytest -q", "powershell", "pytest -q"))
+        finally:
+            r.CFG["test_cmd"] = orig_cmd
 
     def test_run_snippet_streams_live_output(self):
         chunks = []
@@ -889,6 +906,375 @@ class OfflineAndLLMControls(unittest.TestCase):
                 ps_code = 'python -c "import sys; sys.exit(2)"\nif ($LASTEXITCODE -eq 0) { Write-Output "ok" }'
                 rc, _, _ = _rc.run_snippet(ps_code, "powershell", Path(tmp), 20)
                 self.assertEqual(rc, 2)
+
+class CrossPlatformMacLinux(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_platform_helpers_venv_python_and_lms(self):
+        from unittest import mock
+
+        with mock.patch.object(r, "IS_WIN", True):
+            self.assertEqual(r.venv_python(self.repo), self.repo / ".venv" / "Scripts" / "python.exe")
+            self.assertEqual(r.popen_group_kwargs(), {})
+
+        with mock.patch.object(r, "IS_WIN", False):
+            self.assertEqual(r.venv_python(self.repo), self.repo / ".venv" / "bin" / "python")
+            self.assertEqual(r.popen_group_kwargs(), {"start_new_session": True})
+
+        orig_exe = r.CFG.get("python_exe", "")
+        orig_repo = r.REPO_DIR
+        try:
+            r.CFG["python_exe"] = ""
+            r.REPO_DIR = self.repo
+            venv_bin = self.repo / ".venv" / "bin" / "python"
+            venv_bin.parent.mkdir(parents=True)
+            venv_bin.write_text("", encoding="utf-8")
+            with mock.patch.object(r, "IS_WIN", False):
+                self.assertEqual(r.resolve_python(), str(venv_bin))
+            venv_bin.unlink()
+
+            looked_up = []
+
+            def fake_which(name):
+                looked_up.append(name)
+                return "/usr/bin/python3" if name == "python3" else None
+
+            with mock.patch.object(r, "IS_WIN", False), mock.patch.object(r.shutil, "which", side_effect=fake_which):
+                self.assertEqual(r.resolve_python(), "/usr/bin/python3")
+                self.assertEqual(looked_up[0], "python3")
+        finally:
+            r.CFG["python_exe"] = orig_exe
+            r.REPO_DIR = orig_repo
+
+        lms_bin = self.repo / ".lmstudio" / "bin" / "lms"
+        lms_bin.parent.mkdir(parents=True)
+        lms_bin.write_text("", encoding="utf-8")
+        with (
+            mock.patch.object(r, "LMS_NAME", "lms"),
+            mock.patch.object(r.shutil, "which", return_value=None),
+            mock.patch.object(Path, "home", return_value=self.repo),
+        ):
+            self.assertEqual(r.find_lms(), str(lms_bin))
+
+    def test_work_area_win_mac_and_linux(self):
+        from unittest import mock
+
+        fb = (0, 0, 1920, 1080)
+        with mock.patch.object(r, "user32", None):
+            with mock.patch.object(r, "IS_WIN", False), mock.patch.object(r, "IS_MAC", True):
+                self.assertEqual(r.work_area(fb), (0, 28, 1920, 990))
+            with mock.patch.object(r, "IS_WIN", False), mock.patch.object(r, "IS_MAC", False):
+                self.assertEqual(r.work_area(fb), (0, 32, 1920, 1032))
+            with mock.patch.object(r, "IS_WIN", True), mock.patch.object(r, "IS_MAC", False):
+                self.assertEqual(r.work_area(fb), fb)
+
+    def test_clip_cmds_mac_wayland_x11_and_none(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.object(r, "IS_MAC", True):
+            self.assertEqual(r._clip_cmds(), (["pbpaste"], ["pbcopy"]))
+
+        with mock.patch.object(r, "IS_MAC", False):
+            with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=False):
+                with mock.patch.object(r, "_which", side_effect=lambda *ns: ns[0] if ns[0] in ("wl-paste", "wl-copy") else None):
+                    self.assertEqual(r._clip_cmds(), (["wl-paste", "--no-newline"], ["wl-copy"]))
+
+            with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": ""}, clear=False):
+                with mock.patch.object(r, "_which", side_effect=lambda *ns: "xclip" if ns[0] == "xclip" else None):
+                    self.assertEqual(
+                        r._clip_cmds(),
+                        (["xclip", "-selection", "clipboard", "-o"], ["xclip", "-selection", "clipboard", "-i"]),
+                    )
+                with mock.patch.object(r, "_which", side_effect=lambda *ns: "xsel" if ns[0] == "xsel" else None):
+                    self.assertEqual(
+                        r._clip_cmds(),
+                        (["xsel", "--clipboard", "--output"], ["xsel", "--clipboard", "--input"]),
+                    )
+                with mock.patch.object(r, "_which", return_value=None):
+                    self.assertEqual(r._clip_cmds(), (None, None))
+
+    def test_posix_clipboard_external_tool_and_tk_fallback(self):
+        from unittest import mock
+
+        orig_read = r._CLIP_READ_CMD
+        orig_write = r._CLIP_WRITE_CMD
+        orig_res = r._CLIP_RESOLVED
+        orig_owns = r._TK_OWNS_CLIP
+        orig_root = r._TK_ROOT
+        orig_state = dict(r._clip_state)
+        try:
+            r._CLIP_RESOLVED = True
+            r._CLIP_READ_CMD = ["pbpaste"]
+            r._CLIP_WRITE_CMD = ["pbcopy"]
+            r._TK_OWNS_CLIP = False
+            r._TK_ROOT = None
+            r._clip_state.update({"text": None, "seq": 0})
+
+            clip_mem = {"bytes": b""}
+            seen_envs = []
+
+            class Res:
+                def __init__(self, rc, stdout=b""):
+                    self.returncode = rc
+                    self.stdout = stdout
+
+            def fake_subproc_run(cmd, **kw):
+                seen_envs.append(kw.get("env") or {})
+                if cmd == ["pbcopy"]:
+                    clip_mem["bytes"] = kw.get("input", b"")
+                    return Res(0)
+                if cmd == ["pbpaste"]:
+                    return Res(0, clip_mem["bytes"])
+                return Res(1)
+
+            with mock.patch.object(r, "IS_WIN", False), mock.patch.object(r.subprocess, "run", side_effect=fake_subproc_run):
+                self.assertTrue(r.set_clip_text("سلام Mac/Linux"))
+                self.assertEqual(clip_mem["bytes"], "سلام Mac/Linux".encode("utf-8"))
+                self.assertTrue(any(e.get("LC_ALL") == "en_US.UTF-8" for e in seen_envs))
+                seq_after_set = r.get_clip_seq()
+                self.assertEqual(r.get_clip_text(), "سلام Mac/Linux")
+                self.assertEqual(r.get_clip_seq(), seq_after_set)
+
+                clip_mem["bytes"] = b"external copy"
+                self.assertEqual(r.get_clip_text(), "external copy")
+                self.assertEqual(r.get_clip_seq(), seq_after_set + 1)
+
+            with (
+                mock.patch.object(r, "IS_WIN", False),
+                mock.patch.object(r.subprocess, "run", return_value=Res(1)),
+            ):
+                self.assertEqual(r.get_clip_text(), "")
+            with (
+                mock.patch.object(r, "IS_WIN", False),
+                mock.patch.object(r.subprocess, "run", side_effect=OSError("locked")),
+            ):
+                self.assertIsNone(r.get_clip_text())
+
+            class FakeTk:
+                def __init__(self):
+                    self.val = ""
+
+                def clipboard_get(self):
+                    if not self.val:
+                        raise RuntimeError("CLIPBOARD selection doesn't exist")
+                    return self.val
+
+                def clipboard_clear(self):
+                    self.val = ""
+
+                def clipboard_append(self, text):
+                    self.val = text
+
+                def update(self):
+                    pass
+
+            r._CLIP_READ_CMD = None
+            r._CLIP_WRITE_CMD = None
+            r._TK_ROOT = FakeTk()
+            with mock.patch.object(r, "IS_WIN", False):
+                self.assertEqual(r.get_clip_text(), "")
+                self.assertTrue(r.set_clip_text("tk fallback"))
+                self.assertTrue(r._TK_OWNS_CLIP)
+                self.assertEqual(r.get_clip_text(), "tk fallback")
+        finally:
+            r._CLIP_READ_CMD = orig_read
+            r._CLIP_WRITE_CMD = orig_write
+            r._CLIP_RESOLVED = orig_res
+            r._TK_OWNS_CLIP = orig_owns
+            r._TK_ROOT = orig_root
+            r._clip_state.update(orig_state)
+
+    def test_foreground_title_mac_and_linux_backends(self):
+        import os
+        from unittest import mock
+
+        with mock.patch.object(r, "IS_WIN", False), mock.patch.object(r, "IS_MAC", True):
+            with mock.patch.object(r, "_run_text", return_value="AI Studio - Safari") as m_run:
+                self.assertEqual(r.foreground_title(), "AI Studio - Safari")
+                self.assertEqual(m_run.call_args[0][0][0], "osascript")
+
+        with mock.patch.object(r, "IS_WIN", False), mock.patch.object(r, "IS_MAC", False):
+            # xdotool activewindow, then getwindowfocus fallback
+            with mock.patch.object(r, "_which", side_effect=lambda *ns: "xdotool" if ns[0] == "xdotool" else None):
+                with mock.patch.object(r, "_run_text", side_effect=["", "Focused Term"]):
+                    self.assertEqual(r.foreground_title(), "Focused Term")
+
+            # xprop active window parsing (ignores 0x0, reads _NET_WM_NAME)
+            with mock.patch.object(r, "_which", side_effect=lambda *ns: "xprop" if ns[0] == "xprop" else None):
+                with mock.patch.object(r, "_run_text", return_value="_NET_ACTIVE_WINDOW(WINDOW): window id # 0x0"):
+                    self.assertEqual(r.foreground_title(), "")
+                with mock.patch.object(
+                    r,
+                    "_run_text",
+                    side_effect=[
+                        "_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2a00003",
+                        '_NET_WM_NAME(UTF8_STRING) = "AI Studio"',
+                    ],
+                ):
+                    self.assertEqual(r.foreground_title(), "AI Studio")
+
+            # kdotool (KDE Wayland)
+            with mock.patch.object(r, "_which", side_effect=lambda *ns: "kdotool" if ns[0] == "kdotool" else None):
+                with mock.patch.object(r, "_run_text", return_value="KDE Window"):
+                    self.assertEqual(r.foreground_title(), "KDE Window")
+
+            # Sway IPC tree (including floating_nodes)
+            sway_tree = json.dumps({
+                "nodes": [{"focused": False, "nodes": []}],
+                "floating_nodes": [{"focused": True, "name": "Sway Floating"}],
+            })
+            with (
+                mock.patch.dict(os.environ, {"SWAYSOCK": "/tmp/sway.sock"}, clear=False),
+                mock.patch.object(r, "_which", side_effect=lambda *ns: "swaymsg" if ns[0] == "swaymsg" else None),
+                mock.patch.object(r, "_run_text", return_value=sway_tree),
+            ):
+                self.assertEqual(r.foreground_title(), "Sway Floating")
+
+            # Hyprland activewindow JSON
+            with (
+                mock.patch.dict(os.environ, {"SWAYSOCK": "", "HYPRLAND_INSTANCE_SIGNATURE": "sig1"}, clear=False),
+                mock.patch.object(r, "_which", side_effect=lambda *ns: "hyprctl" if ns[0] == "hyprctl" else None),
+                mock.patch.object(r, "_run_text", return_value='{"title": "Hypr Term"}'),
+            ):
+                self.assertEqual(r.foreground_title(), "Hypr Term")
+
+            # Wayland without supported query tool degrades gracefully to ""
+            with (
+                mock.patch.dict(os.environ, {"SWAYSOCK": "", "HYPRLAND_INSTANCE_SIGNATURE": ""}, clear=False),
+                mock.patch.object(r, "_which", return_value=None),
+            ):
+                self.assertEqual(r.foreground_title(), "")
+
+    def test_posix_run_snippet_sh_pwsh_and_kill_tree(self):
+        import io
+        import os
+        import signal
+        from unittest import mock
+
+        seen = []
+
+        class FakeProc:
+            def __init__(self, cmd, **_kw):
+                script_p = Path(cmd[-1])
+                seen.append((cmd, script_p.name, script_p.read_text(encoding="utf-8"), _kw))
+                self.pid = 4321
+                self.returncode = 0
+                self.stdout = io.StringIO("ok\n")
+                self.stderr = io.StringIO("")
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        with (
+            mock.patch.object(r, "IS_WIN", False),
+            mock.patch.object(r.subprocess, "Popen", side_effect=FakeProc),
+            mock.patch.object(r.shutil, "which", side_effect=lambda n: "/bin/bash" if n == "bash" else None),
+        ):
+            rc, out, _ = r.run_snippet("echo hi\r\nls\r\n", "powershell", self.repo, 10)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "ok")
+            cmd, fname, body, kw = seen[-1]
+            self.assertEqual(cmd[0], "/bin/bash")
+            self.assertEqual(fname, "snippet.sh")
+            self.assertNotIn("\r", body)
+            self.assertTrue(kw.get("start_new_session"))
+
+        with (
+            mock.patch.object(r, "IS_WIN", False),
+            mock.patch.object(r.subprocess, "Popen", side_effect=FakeProc),
+            mock.patch.object(r.shutil, "which", side_effect=lambda n: "/usr/bin/pwsh" if n == "pwsh" else None),
+        ):
+            r.run_snippet("$x = 1\nWrite-Host $x", "powershell", self.repo, 10)
+            cmd, fname, _body, _kw = seen[-1]
+            self.assertEqual(cmd[:3], ["/usr/bin/pwsh", "-NoProfile", "-File"])
+            self.assertEqual(fname, "snippet.ps1")
+
+        # POSIX kill_tree uses killpg when child is in its own session, proc.kill() otherwise
+        class KillProc:
+            def __init__(self):
+                self.pid = 9999
+                self.killed = False
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                raise r.subprocess.TimeoutExpired("cmd", timeout)
+
+            def kill(self):
+                self.killed = True
+
+        kp = KillProc()
+        sigkill = getattr(signal, "SIGKILL", 9)
+        with (
+            mock.patch.object(r, "IS_WIN", False),
+            mock.patch.object(os, "getpgid", return_value=9999, create=True),
+            mock.patch.object(os, "getpgrp", return_value=1111, create=True),
+            mock.patch.object(os, "killpg", create=True) as m_killpg,
+            mock.patch.object(signal, "SIGKILL", sigkill, create=True),
+        ):
+            r.kill_tree(kp)
+            self.assertEqual(m_killpg.call_args_list[0][0], (9999, signal.SIGTERM))
+            self.assertEqual(m_killpg.call_args_list[1][0], (9999, sigkill))
+
+        kp2 = KillProc()
+        with (
+            mock.patch.object(r, "IS_WIN", False),
+            mock.patch.object(os, "getpgid", return_value=1111, create=True),
+            mock.patch.object(os, "getpgrp", return_value=1111, create=True),
+            mock.patch.object(os, "killpg", create=True) as m_killpg2,
+        ):
+            r.kill_tree(kp2)
+            self.assertTrue(kp2.killed)
+            m_killpg2.assert_not_called()
+
+    def test_posix_acquire_single_instance(self):
+        import os
+        import types
+        from unittest import mock
+
+        orig_fh = r._LOCK_FH
+        fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=lambda _fh, _op: None)
+        try:
+            r._LOCK_FH = None
+            with (
+                mock.patch.object(r, "IS_WIN", False),
+                mock.patch.object(r.tempfile, "gettempdir", return_value=str(self.repo)),
+                mock.patch.object(os, "getuid", return_value=1000, create=True),
+                mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}),
+            ):
+                self.assertTrue(r.acquire_single_instance())
+                self.assertTrue((self.repo / "repocycle-1000.lock").is_file())
+            if r._LOCK_FH:
+                r._LOCK_FH.close()
+                r._LOCK_FH = None
+
+            def busy_flock(_fh, _op):
+                raise BlockingIOError("already locked")
+
+            fake_fcntl.flock = busy_flock
+            with (
+                mock.patch.object(r, "IS_WIN", False),
+                mock.patch.object(r.tempfile, "gettempdir", return_value=str(self.repo)),
+                mock.patch.object(os, "getuid", return_value=1000, create=True),
+                mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}),
+            ):
+                self.assertFalse(r.acquire_single_instance())
+        finally:
+            if r._LOCK_FH and r._LOCK_FH is not orig_fh:
+                try:
+                    r._LOCK_FH.close()
+                except OSError:
+                    pass
+            r._LOCK_FH = orig_fh
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

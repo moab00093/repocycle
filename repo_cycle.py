@@ -1,7 +1,6 @@
 """Repo Cycle - clipboard-driven snippet runner + local CTX scout for a local git repo.
 
-Python 3.10+, Windows 10/11 (the pure-logic parts also import on other OSes
-so they can be unit-tested; see test_repo_cycle.py).
+Python 3.10+, Windows 10/11, macOS and Linux (X11/XWayland; Wayland degrades gracefully).
 """
 from __future__ import annotations
 
@@ -13,6 +12,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,7 +22,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from ctypes import wintypes
+try:
+    from ctypes import wintypes
+except (ImportError, ValueError):  # pragma: no cover
+    wintypes = None
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -36,7 +39,11 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_PATH = BASE_DIR / "repo_cycle.log"
 IS_WIN = os.name == "nt"
-POLL_MS = 150
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+POLL_MS = 300 if IS_MAC else 150  # macOS polls pbpaste, so poll a bit slower
+UI_FONT = "Segoe UI"
+MONO_FONT = "Consolas"
 
 # === LOGGING SETUP ===
 logger = logging.getLogger("repo_cycle")
@@ -83,6 +90,7 @@ DEFAULT_CONFIG: dict = {
     "allow_dirty_tree": False,       # override clean-tree rule in Scout prompts & patch warnings
     "watch_copy": True,              # monitor the clipboard for copied snippets
     "include_header": True,          # attach AGENTS.md + REPO MAP to Scout prompts
+    "test_cmd": "",                  # "" = auto-detect (tests/run_all.py, pytest, cargo test, npm test)
     "auto_run_inspects": True,       # automatically execute safe inspect/repo_map copies from AI Studio
 }
 
@@ -204,7 +212,11 @@ def is_known_source_title(title: str, hints: list[str] | None = None) -> bool:
     tl = (title or "").lower()
     return any(h in tl for h in cleaned)
 
-# === WIN32 HELPERS ===
+# === PLATFORM LAYER (Windows / macOS / Linux) ===
+# Everything OS-specific lives here: clipboard, foreground-window title,
+# single-instance guard, work area. The rest of the app only calls
+# get_clip_seq / get_clip_text / set_clip_text / foreground_title /
+# work_area / acquire_single_instance / set_dpi_awareness.
 user32 = kernel32 = None
 if IS_WIN:
     try:
@@ -242,6 +254,13 @@ GMEM_MOVEABLE = 0x0002
 ERROR_ALREADY_EXISTS = 183
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _MUTEX = None
+_LOCK_FH = None
+_TK_ROOT = None  # set by the app; used as the clipboard fallback on Linux/macOS
+
+
+def set_tk_root(root) -> None:
+    global _TK_ROOT
+    _TK_ROOT = root
 
 
 def set_dpi_awareness() -> None:
@@ -257,18 +276,130 @@ def set_dpi_awareness() -> None:
 
 
 def acquire_single_instance() -> bool:
-    global _MUTEX
-    if not (IS_WIN and kernel32):
+    global _MUTEX, _LOCK_FH
+    if IS_WIN:
+        if not kernel32:
+            return True
+        _MUTEX = kernel32.CreateMutexW(None, False, "Local\\RepoCycle_SingleInstance")
+        return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+    try:
+        import fcntl
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        _LOCK_FH = open(Path(tempfile.gettempdir()) / f"repocycle-{uid}.lock", "w")
+        fcntl.flock(_LOCK_FH, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released automatically on exit
         return True
-    _MUTEX = kernel32.CreateMutexW(None, False, "Local\\RepoCycle_SingleInstance")
-    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+    except (ImportError, OSError):
+        return _LOCK_FH is None  # lock held elsewhere -> OSError with _LOCK_FH set
+
+
+# ---- non-Windows clipboard ----
+def _which(*names: str) -> str | None:
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def _utf8_env() -> dict:
+    # pbcopy/pbpaste honour LANG; GUI launches often have none and would mangle Unicode.
+    return {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+
+
+def _clip_cmds() -> tuple[list[str] | None, list[str] | None]:
+    """(read_cmd, write_cmd) for the best external clipboard tool, or None -> use Tk."""
+    if IS_MAC:
+        return ["pbpaste"], ["pbcopy"]
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    if wayland and _which("wl-paste") and _which("wl-copy"):
+        return ["wl-paste", "--no-newline"], ["wl-copy"]
+    if _which("xclip"):
+        return ["xclip", "-selection", "clipboard", "-o"], ["xclip", "-selection", "clipboard", "-i"]
+    if _which("xsel"):
+        return ["xsel", "--clipboard", "--output"], ["xsel", "--clipboard", "--input"]
+    return None, None
+
+
+_CLIP_READ_CMD, _CLIP_WRITE_CMD = (None, None)
+_CLIP_RESOLVED = False
+_TK_OWNS_CLIP = False  # we fell back to writing via Tk: reading it with an external tool would deadlock
+_clip_state = {"text": None, "seq": 0}
+
+
+def _resolve_clip_cmds() -> None:
+    global _CLIP_READ_CMD, _CLIP_WRITE_CMD, _CLIP_RESOLVED
+    if not _CLIP_RESOLVED:
+        _CLIP_READ_CMD, _CLIP_WRITE_CMD = _clip_cmds()
+        _CLIP_RESOLVED = True
+
+
+def _posix_read_clip() -> str | None:
+    """'' = no text on clipboard, None = unreadable right now."""
+    _resolve_clip_cmds()
+    # Tk is the fallback when no external tool exists (or while Tk itself owns the clipboard).
+    if _TK_ROOT is not None and (_TK_OWNS_CLIP or not _CLIP_READ_CMD):
+        try:
+            return _TK_ROOT.clipboard_get()
+        except Exception as e:  # TclError: empty / non-text selection
+            return "" if "selection" in str(e).lower() or "form" in str(e).lower() else None
+    if _CLIP_READ_CMD:
+        try:
+            res = subprocess.run(_CLIP_READ_CMD, capture_output=True, timeout=2,
+                                 stdin=subprocess.DEVNULL, env=_utf8_env())
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if res.returncode != 0:
+            return ""  # e.g. xclip: "target STRING not available" for non-text
+        return res.stdout.decode("utf-8", errors="replace")
+    return None
+
+
+def _posix_write_clip(text: str) -> bool:
+    global _TK_OWNS_CLIP
+    _resolve_clip_cmds()
+    if _CLIP_WRITE_CMD:
+        try:
+            # xclip/xsel/wl-copy fork into the background to keep serving the selection
+            res = subprocess.run(_CLIP_WRITE_CMD, input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=3, env=_utf8_env())
+            if res.returncode == 0:
+                _TK_OWNS_CLIP = False
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if _TK_ROOT is not None:
+        try:
+            _TK_ROOT.clipboard_clear()
+            _TK_ROOT.clipboard_append(text)
+            _TK_ROOT.update()
+            _TK_OWNS_CLIP = True
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _posix_refresh_clip() -> str | None:
+    """Read the clipboard and bump a synthetic change counter when its content changed."""
+    text = _posix_read_clip()
+    if text is None:
+        return None
+    if text != _clip_state["text"]:
+        _clip_state["text"] = text
+        _clip_state["seq"] += 1
+    return text
 
 
 def get_clip_seq() -> int:
-    if not user32:
-        return -1
+    if IS_WIN:
+        if not user32:
+            return -1
+        try:
+            return int(user32.GetClipboardSequenceNumber())
+        except Exception:
+            return -1
     try:
-        return int(user32.GetClipboardSequenceNumber())
+        return _clip_state["seq"] if _posix_refresh_clip() is not None else -1
     except Exception:
         return -1
 
@@ -282,11 +413,16 @@ def _open_clipboard(retries: int = 10, delay: float = 0.02) -> bool:
 
 
 def get_clip_text() -> str | None:
-    """Return clipboard text verbatim (CRLF preserved).
+    """Return clipboard text verbatim (CRLF preserved on Windows).
 
     ''   -> clipboard holds no text format (image, files, ...)
-    None -> clipboard could not be opened (locked by another app); retry later
+    None -> clipboard could not be read (locked by another app / no backend); retry later
     """
+    if not IS_WIN:
+        try:
+            return _posix_refresh_clip()
+        except Exception:
+            return None
     if not user32:
         return None
     if not _open_clipboard():
@@ -309,6 +445,17 @@ def get_clip_text() -> str | None:
 
 
 def set_clip_text(text: str) -> bool:
+    if not IS_WIN:
+        if not _posix_write_clip(text):
+            return False
+        # Wait until a read-back shows our text, so the change counter settles on it
+        # (the caller records the counter as "own" and must not see it as a user copy).
+        for _ in range(15):
+            if _posix_refresh_clip() == text:
+                return True
+            time.sleep(0.02)
+        _clip_state["text"], _clip_state["seq"] = text, _clip_state["seq"] + 1
+        return True
     if not user32:
         return False
     data = text.encode("utf-16-le") + b"\x00\x00"
@@ -334,17 +481,88 @@ def set_clip_text(text: str) -> bool:
         user32.CloseClipboard()
 
 
-def foreground_title() -> str:
-    if not user32:
-        return ""
+# ---- foreground window title (trust signal for source_title_hints) ----
+def _run_text(cmd: list[str], timeout: float = 1.5) -> str:
     try:
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=timeout, stdin=subprocess.DEVNULL)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _linux_foreground_title() -> str:
+    if _which("xdotool"):
+        t = _run_text(["xdotool", "getactivewindow", "getwindowname"])
+        if t:
+            return t
+        t = _run_text(["xdotool", "getwindowfocus", "getwindowname"])  # no window manager running
+        if t:
+            return t
+    if _which("xprop"):
+        root = _run_text(["xprop", "-root", "_NET_ACTIVE_WINDOW"])
+        m = re.search(r"window id # (0x[0-9a-fA-F]+)", root)
+        if m and m.group(1) != "0x0":
+            props = _run_text(["xprop", "-id", m.group(1), "_NET_WM_NAME", "WM_NAME"])
+            m2 = re.search(r'_NET_WM_NAME\(\w+\)\s*=\s*"(.*)"', props) or re.search(r'WM_NAME\(\w+\)\s*=\s*"(.*)"', props)
+            if m2:
+                return m2.group(1)
+    if _which("kdotool"):  # KDE Wayland
+        t = _run_text(["kdotool", "getactivewindow", "getwindowname"])
+        if t:
+            return t
+    if os.environ.get("SWAYSOCK") and _which("swaymsg"):
+        try:
+            node = json.loads(_run_text(["swaymsg", "-t", "get_tree"]) or "{}")
+            stack = [node]
+            while stack:
+                n = stack.pop()
+                if n.get("focused"):
+                    return str(n.get("name") or "")
+                stack.extend(n.get("nodes", []) + n.get("floating_nodes", []))
+        except (ValueError, AttributeError):
+            pass
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and _which("hyprctl"):
+        try:
+            return str(json.loads(_run_text(["hyprctl", "activewindow", "-j"]) or "{}").get("title") or "")
+        except ValueError:
+            pass
+    return ""  # e.g. GNOME Wayland forbids this; callers treat "" as "untrusted source"
+
+
+_MAC_TITLE_SCRIPT = (
+    'tell application "System Events"\n'
+    '  set p to first application process whose frontmost is true\n'
+    '  try\n'
+    '    return (name of front window of p)\n'
+    '  on error\n'
+    '    return ""\n'
+    '  end try\n'
+    'end tell'
+)
+
+
+def _mac_foreground_title() -> str:
+    # Needs Accessibility permission for the app running Python; "" if not granted.
+    return _run_text(["osascript", "-e", _MAC_TITLE_SCRIPT], timeout=2.5)
+
+
+def foreground_title() -> str:
+    if IS_WIN:
+        if not user32:
             return ""
-        n = user32.GetWindowTextLengthW(hwnd)
-        buf = ctypes.create_unicode_buffer(n + 1)
-        user32.GetWindowTextW(hwnd, buf, n + 1)
-        return buf.value
+        try:
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            n = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            return buf.value
+        except Exception:
+            return ""
+    try:
+        return _mac_foreground_title() if IS_MAC else _linux_foreground_title()
     except Exception:
         return ""
 
@@ -357,7 +575,26 @@ def work_area(fallback: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
                 return rect.left, rect.top, rect.right, rect.bottom
         except Exception:
             pass
+    if IS_MAC:  # keep clear of the menu bar and the Dock
+        l, t, r, b = fallback
+        return l, t + 28, r, b - 90
+    if not IS_WIN:  # leave room for a typical Linux panel
+        l, t, r, b = fallback
+        return l, t + 32, r, b - 48
     return fallback
+
+
+# ---- process / shell helpers ----
+def popen_group_kwargs() -> dict:
+    """Popen kwargs so the whole child tree can be killed (own session on POSIX)."""
+    return {} if IS_WIN else {"start_new_session": True}
+
+
+def venv_python(repo_dir: Path) -> Path:
+    return repo_dir / ".venv" / ("Scripts" if IS_WIN else "bin") / ("python.exe" if IS_WIN else "python")
+
+
+LMS_NAME = "lms.exe" if IS_WIN else "lms"
 
 
 # === FENCE PARSING ===
@@ -577,7 +814,7 @@ DANGER_PATTERNS = [
     ("git discard/force", r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--|restore\b|stash\s+(?:drop|clear)|branch\s+-D|push\b[^\n]*(?:--force|\s-f\b))"),
     ("network access", r"\bInvoke-WebRequest\b|\bInvoke-RestMethod\b|\bcurl\b|\bwget\b|\biwr\b|\birm\b|urllib\.request|\brequests\.(?:get|post)"),
     ("dynamic code execution", r"\bInvoke-Expression\b|\biex\b|-EncodedCommand|FromBase64String|\bexec\(|\beval\("),
-    ("system change", r"Set-ExecutionPolicy|\breg\s+(?:add|delete)\b|\bnetsh\b|\bschtasks\b|\bsc\s+(?:delete|stop)\b|Stop-Computer|Restart-Computer|\bshutdown\b|\bformat\s+[a-z]:"),
+    ("system change", r"\bsudo\b|\bmkfs\b|\bdd\s+if=|\b(?:chmod|chown)\s+-R\b|\blaunchctl\b|\bsystemctl\s+(?:stop|disable|mask)\b|Set-ExecutionPolicy|\breg\s+(?:add|delete)\b|\bnetsh\b|\bschtasks\b|\bsc\s+(?:delete|stop)\b|Stop-Computer|Restart-Computer|\bshutdown\b|\bformat\s+[a-z]:"),
 ]
 _DANGER_RE = [(label, re.compile(rx, re.IGNORECASE)) for label, rx in DANGER_PATTERNS]
 
@@ -2516,10 +2753,11 @@ def resolve_python() -> str:
     configured = str(CFG.get("python_exe") or "").strip()
     if configured:
         return configured
-    venv = REPO_DIR / ".venv" / "Scripts" / "python.exe"
+    venv = venv_python(REPO_DIR)
     if venv.is_file():
         return str(venv)
-    return shutil.which("python") or shutil.which("python3") or _console_python()
+    names = ("python", "python3") if IS_WIN else ("python3", "python")
+    return next((p for p in (shutil.which(n) for n in names) if p), None) or _console_python()
 
 
 def _needs_bare_start(code: str) -> bool:
@@ -2548,7 +2786,18 @@ def kill_tree(proc: subprocess.Popen) -> None:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
                            timeout=5, creationflags=CREATE_NO_WINDOW)
         else:
-            proc.kill()
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            if pgid is None or pgid == os.getpgrp():  # not in its own group: never signal ourselves
+                proc.kill()
+            else:
+                os.killpg(pgid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(pgid, signal.SIGKILL)
         logger.info("Killed process tree PID %s", proc.pid)
     except Exception:
         logger.exception("Failed killing PID %s", getattr(proc, "pid", "?"))
@@ -2666,6 +2915,44 @@ def extract_traceback_context(output: str, repo_dir: Path, radius: int = 12, max
     return "\n\n".join(blocks)
 
 
+def detect_test_command(repo_dir: Path) -> tuple[str, str, str] | None:
+    """Return (code, runner, label) for repo tests, or None if nothing is detected."""
+    configured = str(CFG.get("test_cmd") or "").strip()
+    if configured:
+        return configured, "powershell", configured
+    if not repo_dir.is_dir():
+        return None
+    if (repo_dir / "tests" / "run_all.py").is_file():
+        return (
+            "import runpy, sys\nsys.argv = ['tests/run_all.py']\nrunpy.run_path('tests/run_all.py', run_name='__main__')",
+            "python",
+            "tests/run_all.py",
+        )
+    if (repo_dir / "test_repo_cycle.py").is_file():
+        return (
+            "import runpy, sys\nsys.argv = ['test_repo_cycle.py']\nrunpy.run_path('test_repo_cycle.py', run_name='__main__')",
+            "python",
+            "test_repo_cycle.py",
+        )
+    if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file():
+        return (
+            "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-m', 'pytest']))",
+            "python",
+            "pytest",
+        )
+    if (repo_dir / "Cargo.toml").is_file():
+        return "cargo test", "powershell", "cargo test"
+    if (repo_dir / "package.json").is_file():
+        return "npm test", "powershell", "npm test"
+    if (repo_dir / "tests").is_dir():
+        return (
+            "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-m', 'pytest']))",
+            "python",
+            "pytest",
+        )
+    return None
+
+
 def run_snippet(
     code: str,
     runner: str,
@@ -2695,21 +2982,28 @@ def run_snippet(
             env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_dir), env.get("PYTHONPATH", "")) if p)
             cmd = [resolve_python(), "-u", str(script)]
         else:
-            script = Path(tmpdir) / "snippet.ps1"
-            header = "" if _needs_bare_start(code) else \
-                "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-            trailer = (
-                "\n$__rc_ok = $?\n"
-                "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-                "if (-not $__rc_ok) { exit 1 }\n"
-            )
-            script.write_text(header + code.rstrip("\r\n") + trailer, encoding="utf-8-sig", newline="")
-            cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+            pwsh = None if IS_WIN else shutil.which("pwsh")
+            if IS_WIN or (pwsh and _PS_STRONG.search(code)):  # PowerShell-flavoured snippet
+                script = Path(tmpdir) / "snippet.ps1"
+                header = "" if _needs_bare_start(code) else \
+                    "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+                trailer = (
+                    "\n$__rc_ok = $?\n"
+                    "if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+                    "if (-not $__rc_ok) { exit 1 }\n"
+                )
+                script.write_text(header + code.rstrip("\r\n") + trailer, encoding="utf-8-sig", newline="")
+                cmd = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)] if IS_WIN
+                       else [pwsh, "-NoProfile", "-File", str(script)])
+            else:  # POSIX shell (bash/sh); strip CR from text copied out of a Windows browser
+                script = Path(tmpdir) / "snippet.sh"
+                script.write_text(code.replace("\r\n", "\n").rstrip("\n") + "\n", encoding="utf-8", newline="\n")
+                cmd = [shutil.which("bash") or shutil.which("sh") or "/bin/sh", str(script)]
 
         proc = subprocess.Popen(
             cmd, cwd=repo_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-            bufsize=1, creationflags=CREATE_NO_WINDOW,
+            bufsize=1, creationflags=CREATE_NO_WINDOW, **popen_group_kwargs(),
         )
         if on_proc:
             on_proc(proc)
@@ -2825,7 +3119,7 @@ def find_lms() -> str | None:
     found = shutil.which("lms")
     if found:
         return found
-    default_lms = Path.home() / ".lmstudio" / "bin" / "lms.exe"
+    default_lms = Path.home() / ".lmstudio" / "bin" / LMS_NAME
     return str(default_lms) if default_lms.is_file() else None
 
 
@@ -2861,10 +3155,10 @@ def is_llm_server_up(timeout: float = 1.5) -> bool:
 
 
 def get_llm_status(timeout: float = 1.5) -> dict:
-    """Inspect whether lms.exe is installed, API server is up, and target model is loaded."""
+    """Inspect whether the lms CLI is installed, API server is up, and target model is loaded."""
     lms = find_lms()
     if not lms:
-        return {"lms_path": None, "server_up": False, "loaded_models": [], "ready": False, "reason": "lms.exe not found"}
+        return {"lms_path": None, "server_up": False, "loaded_models": [], "ready": False, "reason": f"{LMS_NAME} not found"}
     server_up = is_llm_server_up(timeout=timeout)
     if not server_up:
         return {"lms_path": lms, "server_up": False, "loaded_models": [], "ready": False, "reason": "server offline"}
@@ -2918,7 +3212,7 @@ def start_and_load_llm(on_stage=None, is_cancelled=None) -> str:
     global _CACHED_MODEL_ID
     lms = find_lms()
     if not lms:
-        raise RuntimeError("LM Studio CLI (lms.exe) not found.")
+        raise RuntimeError(f"LM Studio CLI ({LMS_NAME}) not found.")
 
     def _cancelled() -> bool:
         return bool(is_cancelled and is_cancelled())
@@ -3021,7 +3315,7 @@ def stop_lm_studio() -> None:
         return
     lms = find_lms()
     if not lms:
-        logger.info("lms.exe not found during stop; skipping LM Studio shutdown")
+        logger.info("%s not found during stop; skipping LM Studio shutdown", LMS_NAME)
         return
     if not is_llm_server_up(timeout=0.5):
         logger.info("LM Studio server offline during stop; skipping shutdown")
@@ -3035,271 +3329,6 @@ def stop_lm_studio() -> None:
             logger.info("Ran lms %s", " ".join(args))
         except Exception:
             logger.exception("Error running lms %s", " ".join(args))
-
-
-# === SYSTEM TRAY (Win32) ===
-class _Win32TrayIcon:
-    """Lightweight Windows notification-area icon using pure ctypes (no extra deps)."""
-
-    _WM_TRAY = 0x8001  # WM_APP + 1
-
-    def __init__(self, on_open, on_quit, tooltip: str = "Repo Cycle"):
-        self._on_open = on_open
-        self._on_quit = on_quit
-        self._tooltip = tooltip[:127]
-        self._hwnd = None
-        self._thread = None
-        self._ready_evt = threading.Event()
-        self.active = False
-
-    def start(self) -> bool:
-        if not (IS_WIN and user32 and kernel32):
-            return False
-        self._thread = threading.Thread(target=self._run, name="TrayThread", daemon=True)
-        self._thread.start()
-        self._ready_evt.wait(timeout=1.5)
-        return self.active
-
-    def stop(self) -> None:
-        hwnd = self._hwnd
-        if hwnd and user32:
-            try:
-                user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-            except Exception:
-                pass
-        self.active = False
-
-    def _create_icon(self, gdi32) -> tuple[int, bool]:
-        try:
-            px = bytearray(16 * 16 * 4)
-            for y in range(16):
-                for x in range(16):
-                    dx = x - 7.5
-                    dy = y - 7.5
-                    d2 = dx * dx + dy * dy
-                    off = (y * 16 + x) * 4
-                    if d2 <= 30.25:  # inner orange circle (#E95420)
-                        px[off:off + 4] = bytes((0x20, 0x54, 0xE9, 0xFF))
-                    elif d2 <= 49.0:  # outer dark ring (#2C2428)
-                        px[off:off + 4] = bytes((0x28, 0x24, 0x2C, 0xFF))
-
-            class _ICONINFO(ctypes.Structure):
-                _fields_ = [
-                    ("fIcon", wintypes.BOOL),
-                    ("xHotspot", wintypes.DWORD),
-                    ("yHotspot", wintypes.DWORD),
-                    ("hbmMask", wintypes.HBITMAP),
-                    ("hbmColor", wintypes.HBITMAP),
-                ]
-
-            color_buf = (ctypes.c_ubyte * len(px)).from_buffer(px)
-            mask_buf = (ctypes.c_ubyte * 32)()
-            h_color = gdi32.CreateBitmap(16, 16, 1, 32, ctypes.byref(color_buf))
-            h_mask = gdi32.CreateBitmap(16, 16, 1, 1, ctypes.byref(mask_buf))
-            if h_color and h_mask:
-                ii = _ICONINFO(True, 0, 0, h_mask, h_color)
-                h_icon = user32.CreateIconIndirect(ctypes.byref(ii))
-                gdi32.DeleteObject(h_color)
-                gdi32.DeleteObject(h_mask)
-                if h_icon:
-                    return h_icon, True
-            if h_color:
-                gdi32.DeleteObject(h_color)
-            if h_mask:
-                gdi32.DeleteObject(h_mask)
-        except Exception:
-            pass
-        return user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR)), False
-
-    def _run(self) -> None:
-        h_icon = None
-        owns_icon = False
-        cls_name = f"RepoCycleTray_{os.getpid()}"
-        hinst = None
-        try:
-            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-            gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-
-            _WNDPROC = ctypes.WINFUNCTYPE(
-                ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
-            )
-
-            class _WNDCLASSEXW(ctypes.Structure):
-                _fields_ = [
-                    ("cbSize", wintypes.UINT),
-                    ("style", wintypes.UINT),
-                    ("lpfnWndProc", _WNDPROC),
-                    ("cbClsExtra", ctypes.c_int),
-                    ("cbWndExtra", ctypes.c_int),
-                    ("hInstance", wintypes.HINSTANCE),
-                    ("hIcon", wintypes.HICON),
-                    ("hCursor", wintypes.HANDLE),
-                    ("hbrBackground", wintypes.HBRUSH),
-                    ("lpszMenuName", wintypes.LPCWSTR),
-                    ("lpszClassName", wintypes.LPCWSTR),
-                    ("hIconSm", wintypes.HICON),
-                ]
-
-            class _GUID(ctypes.Structure):
-                _fields_ = [
-                    ("Data1", wintypes.DWORD),
-                    ("Data2", wintypes.WORD),
-                    ("Data3", wintypes.WORD),
-                    ("Data4", wintypes.BYTE * 8),
-                ]
-
-            class _NOTIFYICONDATAW(ctypes.Structure):
-                _fields_ = [
-                    ("cbSize", wintypes.DWORD),
-                    ("hWnd", wintypes.HWND),
-                    ("uID", wintypes.UINT),
-                    ("uFlags", wintypes.UINT),
-                    ("uCallbackMessage", wintypes.UINT),
-                    ("hIcon", wintypes.HICON),
-                    ("szTip", ctypes.c_wchar * 128),
-                    ("dwState", wintypes.DWORD),
-                    ("dwStateMask", wintypes.DWORD),
-                    ("szInfo", ctypes.c_wchar * 256),
-                    ("uVersion", wintypes.UINT),
-                    ("szInfoTitle", ctypes.c_wchar * 64),
-                    ("dwInfoFlags", wintypes.DWORD),
-                    ("guidItem", _GUID),
-                    ("hBalloonIcon", wintypes.HICON),
-                ]
-
-            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-            user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
-            user32.RegisterClassExW.restype = wintypes.ATOM
-            user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
-            user32.CreateWindowExW.argtypes = [
-                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
-            ]
-            user32.CreateWindowExW.restype = wintypes.HWND
-            user32.DestroyWindow.argtypes = [wintypes.HWND]
-            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-            user32.DefWindowProcW.restype = ctypes.c_ssize_t
-            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
-            user32.GetMessageW.restype = wintypes.BOOL
-            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
-            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-            user32.PostQuitMessage.argtypes = [ctypes.c_int]
-            user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
-            user32.LoadIconW.restype = wintypes.HICON
-            user32.DestroyIcon.argtypes = [wintypes.HICON]
-            user32.CreateIconIndirect.argtypes = [ctypes.c_void_p]
-            user32.CreateIconIndirect.restype = wintypes.HICON
-            user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
-            user32.RegisterWindowMessageW.restype = wintypes.UINT
-            user32.CreatePopupMenu.restype = wintypes.HMENU
-            user32.DestroyMenu.argtypes = [wintypes.HMENU]
-            user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
-            user32.TrackPopupMenu.argtypes = [
-                wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
-                ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
-            ]
-            user32.TrackPopupMenu.restype = ctypes.c_int
-            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
-            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
-            gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
-            gdi32.CreateBitmap.restype = wintypes.HBITMAP
-            gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-
-            hinst = kernel32.GetModuleHandleW(None)
-            h_icon, owns_icon = self._create_icon(gdi32)
-            taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
-            nid = _NOTIFYICONDATAW()
-
-            def show_menu(hwnd):
-                pt = wintypes.POINT()
-                user32.GetCursorPos(ctypes.byref(pt))
-                user32.SetForegroundWindow(hwnd)
-                hmenu = user32.CreatePopupMenu()
-                if not hmenu:
-                    return
-                try:
-                    user32.AppendMenuW(hmenu, 0x0000, 1001, "Open Repo Cycle")
-                    user32.AppendMenuW(hmenu, 0x0800, 0, None)  # MF_SEPARATOR
-                    user32.AppendMenuW(hmenu, 0x0000, 1002, "Quit")
-                    cmd = user32.TrackPopupMenu(hmenu, 0x0002 | 0x0100 | 0x0080, pt.x, pt.y, 0, hwnd, None)
-                    user32.PostMessageW(hwnd, 0x0000, 0, 0)  # WM_NULL
-                finally:
-                    user32.DestroyMenu(hmenu)
-                if cmd == 1001:
-                    self._on_open()
-                elif cmd == 1002:
-                    self._on_quit()
-
-            def wndproc(hwnd, msg, wparam, lparam):
-                if taskbar_created and msg == taskbar_created:
-                    shell32.Shell_NotifyIconW(0x00000000, ctypes.byref(nid))  # NIM_ADD
-                    return 0
-                if msg == self._WM_TRAY:
-                    ev = lparam & 0xFFFF
-                    if ev in (0x0202, 0x0203):  # WM_LBUTTONUP, WM_LBUTTONDBLCLK
-                        self._on_open()
-                    elif ev == 0x0205:  # WM_RBUTTONUP
-                        show_menu(hwnd)
-                    return 0
-                if msg == 0x0010:  # WM_CLOSE
-                    user32.DestroyWindow(hwnd)
-                    return 0
-                if msg == 0x0002:  # WM_DESTROY
-                    shell32.Shell_NotifyIconW(0x00000002, ctypes.byref(nid))  # NIM_DELETE
-                    user32.PostQuitMessage(0)
-                    return 0
-                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-
-            self._wndproc_ref = _WNDPROC(wndproc)
-            wc = _WNDCLASSEXW()
-            wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
-            wc.lpfnWndProc = self._wndproc_ref
-            wc.hInstance = hinst
-            wc.lpszClassName = cls_name
-            if not user32.RegisterClassExW(ctypes.byref(wc)):
-                return
-
-            hwnd = user32.CreateWindowExW(0, cls_name, "RepoCycleTray", 0, 0, 0, 0, 0, None, None, hinst, None)
-            if not hwnd:
-                return
-            self._hwnd = hwnd
-
-            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
-            nid.hWnd = hwnd
-            nid.uID = 1
-            nid.uFlags = 0x00000001 | 0x00000002 | 0x00000004  # NIF_MESSAGE | NIF_ICON | NIF_TIP
-            nid.uCallbackMessage = self._WM_TRAY
-            nid.hIcon = h_icon
-            nid.szTip = self._tooltip
-            if shell32.Shell_NotifyIconW(0x00000000, ctypes.byref(nid)):
-                self.active = True
-            self._ready_evt.set()
-
-            msg = wintypes.MSG()
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
-        except Exception:
-            logger.exception("Win32 tray icon thread failed")
-        finally:
-            self.active = False
-            self._hwnd = None
-            self._ready_evt.set()
-            if owns_icon and h_icon and user32:
-                try:
-                    user32.DestroyIcon(h_icon)
-                except Exception:
-                    pass
-            if hinst and user32:
-                try:
-                    user32.UnregisterClassW(cls_name, hinst)
-                except Exception:
-                    pass
 
 
 # === UI (Ubuntu Yaru Style) ===
@@ -3333,9 +3362,81 @@ _YARU = {
 }
 
 
+def _init_fonts(root) -> None:
+    """Pick UI/mono fonts that exist on this OS (Segoe/Consolas are Windows-only)."""
+    global UI_FONT, MONO_FONT
+    try:
+        from tkinter import font as tkfont
+        have = {f.lower(): f for f in tkfont.families(root)}
+    except Exception:
+        return
+    if IS_WIN:
+        ui, mono = ["Segoe UI"], ["Consolas"]
+    elif IS_MAC:
+        ui, mono = ["Helvetica Neue", "Helvetica", "Arial"], ["Menlo", "Monaco", "Courier New"]
+    else:
+        ui = ["Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", "Liberation Sans"]
+        mono = ["Ubuntu Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Courier"]
+    UI_FONT = next((have[n.lower()] for n in ui if n.lower() in have), "TkDefaultFont" if not IS_WIN else UI_FONT)
+    MONO_FONT = next((have[n.lower()] for n in mono if n.lower() in have), "TkFixedFont" if not IS_WIN else MONO_FONT)
+
+
+if tk is not None:
+    class FlatButton(tk.Label):
+        """Label-based flat button. macOS's native tk.Button ignores bg/fg, so colours would be lost there."""
+
+        _IGNORED = ("activebackground", "activeforeground", "relief", "bd", "highlightthickness", "disabledforeground")
+
+        def __init__(self, parent, text="", command=None, bg=None, fg=None, disabledforeground=None, **kw):
+            self._command = command
+            self._state = "normal"
+            self._fg = fg
+            self._disabled_fg = disabledforeground
+            for k in self._IGNORED:
+                kw.pop(k, None)
+            super().__init__(parent, text=text, bg=bg, fg=fg, **kw)
+            self.bind("<Button-1>", self._on_click)
+
+        def _on_click(self, _event=None):
+            if self._state == "normal" and self._command:
+                self._command()
+
+        def invoke(self):
+            self._on_click()
+
+        def configure(self, cnf=None, **kw):
+            if cnf:
+                kw.update(cnf)
+            state = kw.pop("state", None)
+            if "command" in kw:
+                self._command = kw.pop("command")
+            for k in self._IGNORED:
+                kw.pop(k, None)
+            if "foreground" in kw:
+                kw["fg"] = kw.pop("foreground")
+            if "fg" in kw:
+                self._fg = kw["fg"]
+            if state is not None:
+                self._state = state
+            if state is not None or "fg" in kw:
+                kw["fg"] = self._disabled_fg if (self._state == "disabled" and self._disabled_fg) else self._fg
+            return super().configure(**kw)
+
+        config = configure
+
+        def cget(self, key):
+            if key == "state":
+                return self._state
+            return super().cget(key)
+
+        __getitem__ = cget
+
+
 class RepoCycleApp:
     def __init__(self, root: "tk.Tk"):
         self.root = root
+        _init_fonts(root)
+        set_tk_root(root)
         self.root.title("Repo Cycle - Checking LLM...")
         self.root.geometry("980x675")
         self.root.minsize(800, 295)
@@ -3379,25 +3480,25 @@ class RepoCycleApp:
         header = tk.Frame(root, bg=_YARU["header"], padx=12, pady=8)
         header.pack(fill="x")
 
-        dot = tk.Label(header, text="●", bg=_YARU["header"], fg=_YARU["orange"], font=("Segoe UI", 11))
+        dot = tk.Label(header, text="●", bg=_YARU["header"], fg=_YARU["orange"], font=(UI_FONT, 11))
         dot.pack(side="left", padx=(0, 6))
         self.status = tk.Label(
             header, text=f"Repo: {REPO_DIR.name or REPO_DIR}",
-            bg=_YARU["header"], fg="#FFFFFF", font=("Segoe UI", 10, "bold"), anchor="w",
+            bg=_YARU["header"], fg="#FFFFFF", font=(UI_FONT, 10, "bold"), anchor="w",
         )
         self.status.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self.git_pill = tk.Label(
             header, text="Git: …", bg=_YARU["header_btn"], fg="#D8D4D6",
-            font=("Segoe UI", 8, "bold"), padx=9, pady=3,
+            font=(UI_FONT, 8, "bold"), padx=9, pady=3,
         )
         self.git_pill.pack(side="left", padx=(0, 8))
 
-        self.tray_btn = self._mk_btn(
-            header, "To Tray", self.minimize_to_tray,
-            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F5F4F2", padx=10, pady=4,
+        self.quit_btn = self._mk_btn(
+            header, "Quit", self.quit_all,
+            bg=_YARU["red"], hover_bg=_YARU["red_hover"], fg="#FFFFFF", bold=True, padx=12, pady=4,
         )
-        self.tray_btn.pack(side="right", padx=(6, 0))
+        self.quit_btn.pack(side="right", padx=(6, 0))
 
         self.cancel_btn = self._mk_btn(
             header, "Cancel", self.cancel_run,
@@ -3430,7 +3531,7 @@ class RepoCycleApp:
             command=self._on_toggle_auto_inspect,
             bg=_YARU["header"], fg="#F5F4F2", selectcolor=_YARU["header_btn"],
             activebackground=_YARU["header"], activeforeground="#FFFFFF",
-            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+            font=(UI_FONT, 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="right", padx=(0, 8))
 
         self.watch_var = tk.BooleanVar(value=cfg_bool("watch_copy", True))
@@ -3439,7 +3540,7 @@ class RepoCycleApp:
             command=self._on_toggle_watch_copy,
             bg=_YARU["header"], fg="#F5F4F2", selectcolor=_YARU["header_btn"],
             activebackground=_YARU["header"], activeforeground="#FFFFFF",
-            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+            font=(UI_FONT, 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="right", padx=(0, 8))
 
         # --- Main Body Container ---
@@ -3456,11 +3557,11 @@ class RepoCycleApp:
         llm_bar = tk.Frame(card, bg=_YARU["surface"])
         llm_bar.pack(fill="x", pady=(0, 8))
 
-        self.llm_dot = tk.Label(llm_bar, text="●", bg=_YARU["surface"], fg=_YARU["muted"], font=("Segoe UI", 10))
+        self.llm_dot = tk.Label(llm_bar, text="●", bg=_YARU["surface"], fg=_YARU["muted"], font=(UI_FONT, 10))
         self.llm_dot.pack(side="left", padx=(0, 5))
         self.llm_lbl = tk.Label(
             llm_bar, text="LLM: checking...", bg=_YARU["surface"], fg=_YARU["muted"],
-            font=("Segoe UI", 9, "bold"), anchor="w",
+            font=(UI_FONT, 9, "bold"), anchor="w",
         )
         self.llm_lbl.pack(side="left", padx=(0, 10))
 
@@ -3477,13 +3578,13 @@ class RepoCycleApp:
         self.reasoning_var = tk.StringVar(value=cur_effort)
         self.reasoning_combo = ttk.Combobox(
             llm_bar, textvariable=self.reasoning_var, values=effort_vals,
-            state="readonly", width=9, font=("Segoe UI", 9),
+            state="readonly", width=9, font=(UI_FONT, 9),
         )
         self.reasoning_combo.pack(side="right")
         self.reasoning_combo.bind("<<ComboboxSelected>>", self._on_reasoning_change)
         tk.Label(
             llm_bar, text="Reasoning:", bg=_YARU["surface"], fg=_YARU["muted"],
-            font=("Segoe UI", 9),
+            font=(UI_FONT, 9),
         ).pack(side="right", padx=(0, 6))
 
         tk.Frame(card, bg="#E6E3DF", height=1).pack(fill="x", pady=(0, 8))
@@ -3492,18 +3593,18 @@ class RepoCycleApp:
         task_hdr.pack(fill="x", pady=(0, 5))
         self.task_title_lbl = tk.Label(
             task_hdr, text="Task for Scout", bg=_YARU["surface"], fg=_YARU["text"],
-            font=("Segoe UI", 9, "bold"),
+            font=(UI_FONT, 9, "bold"),
         )
         self.task_title_lbl.pack(side="left")
         tk.Label(
             task_hdr, text="Enter: Scout & Copy  ·  Shift+Enter: Newline  ·  Ctrl+Enter: Run",
-            bg=_YARU["surface"], fg=_YARU["muted"], font=("Segoe UI", 8),
+            bg=_YARU["surface"], fg=_YARU["muted"], font=(UI_FONT, 8),
         ).pack(side="right")
 
         self.task_border = tk.Frame(card, bg="#C8C3BE", padx=1, pady=1)
         self.task_border.pack(fill="x", pady=(0, 10))
         self.task_entry = tk.Text(
-            self.task_border, height=3, wrap="word", font=("Segoe UI", 10),
+            self.task_border, height=3, wrap="word", font=(UI_FONT, 10),
             bg="#FFFFFF", fg=_YARU["text"], insertbackground=_YARU["orange"],
             selectbackground=_YARU["orange"], selectforeground="#FFFFFF",
             relief="flat", bd=0, padx=8, pady=6, undo=True,
@@ -3531,13 +3632,19 @@ class RepoCycleApp:
         self.run_btn.pack(side="left", padx=(8, 8))
         self._set_run_enabled(False)
 
+        self.test_btn = self._mk_btn(
+            actions, "Run Tests", self.run_tests,
+            bg=_YARU["blue"], hover_bg=_YARU["blue_hover"], fg="#FFFFFF", bold=True, padx=11, pady=5,
+        )
+        self.test_btn.pack(side="left", padx=(0, 10))
+
         self.allow_dirty_var = tk.BooleanVar(value=cfg_bool("allow_dirty_tree", False))
         tk.Checkbutton(
             actions, text="Allow dirty tree", variable=self.allow_dirty_var,
             command=self._on_toggle_allow_dirty,
             bg=_YARU["surface"], fg=_YARU["text"], selectcolor="#FFFFFF",
             activebackground=_YARU["surface"], activeforeground=_YARU["text"],
-            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+            font=(UI_FONT, 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="left")
 
         self.auto_confirm_var = tk.BooleanVar(value=not cfg_bool("confirm_dangerous", True))
@@ -3546,7 +3653,7 @@ class RepoCycleApp:
             command=self._on_toggle_auto_confirm,
             bg=_YARU["surface"], fg=_YARU["text"], selectcolor="#FFFFFF",
             activebackground=_YARU["surface"], activeforeground=_YARU["text"],
-            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+            font=(UI_FONT, 9), highlightthickness=0, bd=0, cursor="hand2",
         ).pack(side="left", padx=(10, 0))
 
         self.scout_btn = self._mk_btn(
@@ -3567,7 +3674,7 @@ class RepoCycleApp:
             command=self._on_toggle_include_header,
             bg=_YARU["surface"], fg=_YARU["text"], selectcolor="#FFFFFF",
             activebackground=_YARU["surface"], activeforeground=_YARU["text"],
-            font=("Segoe UI", 9), highlightthickness=0, bd=0, cursor="hand2",
+            font=(UI_FONT, 9), highlightthickness=0, bd=0, cursor="hand2",
         )
         self.include_header_cb.pack(side="right", padx=(0, 10))
 
@@ -3581,8 +3688,8 @@ class RepoCycleApp:
         self.info_accent.pack(side="left", fill="y")
         self.info = tk.Label(
             status_inner, justify="left", anchor="w", bg=_YARU["surface"],
-            fg=_YARU["text"] if ok else _YARU["red"], font=("Segoe UI", 9), padx=10, pady=6,
-            text=("Ready. Clipboard Runner active (checking LLM...)." if ok
+            fg=_YARU["text"] if ok else _YARU["red"], font=(UI_FONT, 9), padx=10, pady=6,
+            text=("Ready. Clipboard Runner & Tests active (checking LLM...)." if ok
                   else f"WARNING: repo_dir not found in config.json: {REPO_DIR}"),
         )
         self.info.pack(side="left", fill="x", expand=True)
@@ -3606,7 +3713,7 @@ class RepoCycleApp:
         self.hist_next_btn.pack(side="left", padx=(4, 8))
         self.hist_lbl = tk.Label(
             hist_bar, text="History: empty", bg=_YARU["term_bar"], fg=_YARU["term_muted"],
-            font=("Segoe UI", 8), anchor="w",
+            font=(UI_FONT, 8), anchor="w",
         )
         self.hist_lbl.pack(side="left", fill="x", expand=True)
         self.copy_shown_btn = self._mk_btn(
@@ -3617,7 +3724,7 @@ class RepoCycleApp:
         self._update_history_bar()
 
         self.box = scrolledtext.ScrolledText(
-            self.box_frame, wrap="word", font=("Consolas", 9), state="disabled",
+            self.box_frame, wrap="word", font=(MONO_FONT, 9), state="disabled",
             bg=_YARU["term_bg"], fg=_YARU["term_fg"], insertbackground=_YARU["orange"],
             selectbackground=_YARU["orange"], selectforeground="#FFFFFF",
             relief="flat", bd=0, padx=10, pady=8,
@@ -3634,7 +3741,7 @@ class RepoCycleApp:
         inner = tk.Frame(self.toast_border, bg="#FFFFFF", padx=12, pady=10)
         inner.pack(fill="both", expand=True)
         self.toast_lbl = tk.Label(
-            inner, text="", bg="#FFFFFF", fg=_YARU["green"], font=("Segoe UI", 9, "bold"),
+            inner, text="", bg="#FFFFFF", fg=_YARU["green"], font=(UI_FONT, 9, "bold"),
             justify="left", anchor="w", wraplength=350,
         )
         self.toast_lbl.pack(fill="x", pady=(0, 8))
@@ -3655,6 +3762,9 @@ class RepoCycleApp:
         ).pack(side="right")
 
         self.root.bind("<Control-Return>", self._on_run_key)
+        if IS_MAC:
+            self.root.bind("<Command-Return>", self._on_run_key)
+            self.task_entry.bind("<Command-Return>", self._on_run_key)
         self.run_btn.bind("<Return>", self._on_run_key)
         self._apply_llm_status(self.llm_status_info)
         self.root.after(POLL_MS, self._poll_clipboard)
@@ -3663,11 +3773,6 @@ class RepoCycleApp:
         self.root.after(6000, self._schedule_llm_poll)
         self.root.after(250, self._refresh_git_pill_async)
         self.root.after(5000, self._schedule_git_poll)
-        self.tray = _Win32TrayIcon(
-            on_open=lambda: self.ui_queue.put(("tray_restore", None)),
-            on_quit=lambda: self.ui_queue.put(("tray_quit", None)),
-        )
-        self.tray.start()
         if not ok:
             self.root.after(400, self.browse_repo)
         logger.info("RepoCycleApp started (repo=%s, model=%s)", REPO_DIR, CFG["model"])
@@ -3675,8 +3780,8 @@ class RepoCycleApp:
     # ---- small helpers ----
     def _mk_btn(self, parent, text: str, command, bg: str, hover_bg: str, fg: str,
                 bold: bool = False, padx: int = 10, pady: int = 4) -> "tk.Button":
-        font = ("Segoe UI", 9, "bold") if bold else ("Segoe UI", 9)
-        btn = tk.Button(
+        font = (UI_FONT, 9, "bold") if bold else (UI_FONT, 9)
+        btn = (FlatButton if IS_MAC else tk.Button)(
             parent, text=text, command=command, bg=bg, fg=fg,
             activebackground=hover_bg, activeforeground=fg,
             disabledforeground=_YARU["disabled_fg"],
@@ -3710,7 +3815,7 @@ class RepoCycleApp:
             self.task_title_lbl.config(text="Task for Scout", fg=_YARU["text"])
             self.task_entry.config(state="normal", bg="#FFFFFF", fg=_YARU["text"])
         else:
-            why = "lms.exe not found" if not lms_ok else "load LLM to enable"
+            why = f"{LMS_NAME} not found" if not lms_ok else "load LLM to enable"
             self.task_title_lbl.config(text=f"Task for Scout (disabled — {why})", fg=_YARU["muted"])
             self.task_entry.config(state="disabled", bg="#F0EEEB", fg=_YARU["muted"])
         can_scout = self.llm_ready and (not self.busy) and (not self.llm_busy) and (not self.stopping)
@@ -3719,6 +3824,7 @@ class RepoCycleApp:
     def _set_busy_controls(self, busy: bool):
         self.busy = busy
         self._set_btn_enabled(self.load_btn, not busy)
+        self._set_btn_enabled(self.test_btn, not busy)
         self._set_btn_enabled(self.repo_map_btn, not busy)
         self._set_btn_enabled(self.browse_btn, not busy)
         self.include_header_cb.config(state="disabled" if busy else "normal")
@@ -3791,11 +3897,11 @@ class RepoCycleApp:
         lms_ok = bool(status.get("lms_path"))
         if not lms_ok:
             self.llm_dot.config(fg=_YARU["muted"])
-            self.llm_lbl.config(text="LLM: lms.exe not found (offline mode)", fg=_YARU["muted"])
+            self.llm_lbl.config(text=f"LLM: {LMS_NAME} not found (offline mode)", fg=_YARU["muted"])
             self.llm_btn._normal_bg = _YARU["blue"]
             self.llm_btn._hover_bg = _YARU["blue_hover"]
             self.llm_btn.config(text="Load LLM", fg="#FFFFFF", activebackground=_YARU["blue_hover"], activeforeground="#FFFFFF")
-            self.root.title("Repo Cycle - Offline (no lms.exe)")
+            self.root.title(f"Repo Cycle - Offline (no {LMS_NAME})")
         elif self.llm_ready:
             loaded_name = (status.get("loaded_models") or [CFG.get("model")])[0]
             self.llm_dot.config(fg=_YARU["green"])
@@ -3817,7 +3923,7 @@ class RepoCycleApp:
         if self.busy or self.llm_busy or self.stopping:
             return
         if not find_lms():
-            self._set_info("lms.exe not found — install LM Studio CLI to load models.", _YARU["red"])
+            self._set_info(f"{LMS_NAME} not found — install LM Studio CLI to load models.", _YARU["red"])
             return
         self.llm_busy = True
         self._llm_op_id += 1
@@ -3861,7 +3967,7 @@ class RepoCycleApp:
         elif action == "load":
             self._set_info("LLM did not finish loading — Scout remains disabled.", _YARU["amber"])
         else:
-            self._set_info("LLM unloaded — Scout disabled; Clipboard Runner active.", _YARU["muted"])
+            self._set_info("LLM unloaded — Scout disabled; Clipboard Runner & Tests active.", _YARU["muted"])
 
     def _on_reasoning_change(self, _event=None):
         val = self.reasoning_var.get().strip()
@@ -4006,7 +4112,11 @@ class RepoCycleApp:
         try:
             if not LOG_PATH.exists():
                 LOG_PATH.write_text("", encoding="utf-8")
-            os.startfile(str(LOG_PATH))
+            if IS_WIN:
+                os.startfile(str(LOG_PATH))
+            else:
+                subprocess.Popen(["open" if IS_MAC else "xdg-open", str(LOG_PATH)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:
             messagebox.showerror("Log Error", f"Could not open {LOG_PATH}:\n{e}")
 
@@ -4026,22 +4136,8 @@ class RepoCycleApp:
         if not self.console_visible:
             self.toggle_console()
         self.root.deiconify()
-        try:
-            if self.root.state() == "iconic":
-                self.root.state("normal")
-        except Exception:
-            pass
         self.root.lift()
         self.root.focus_force()
-
-    def minimize_to_tray(self):
-        if self.stopping:
-            return
-        self.hide_toast()
-        if getattr(self, "tray", None) and self.tray.active:
-            self.root.withdraw()
-        else:
-            self.root.iconify()
 
     def show_toast(self, text: str, color: str = "#0E8420", border: str = "#0E8420",
                    show_run: bool = True, auto_hide_ms: int = 0):
@@ -4151,7 +4247,7 @@ class RepoCycleApp:
     # ---- clipboard ----
     def set_clipboard(self, text: str):
         if not set_clip_text(text):
-            logger.warning("Win32 clipboard write failed; falling back to Tk")
+            logger.warning("Native clipboard write failed; falling back to Tk")
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
         seq = get_clip_seq()
@@ -4244,10 +4340,6 @@ class RepoCycleApp:
                     if kind == "quit_app":
                         quit_now = True
                         break
-                    elif kind == "tray_restore":
-                        self.bring_window_front()
-                    elif kind == "tray_quit":
-                        self.quit_all()
                     elif kind == "analysis_done":
                         self._apply_analysis(payload)
                     elif kind == "exec_done":
@@ -4582,6 +4674,24 @@ class RepoCycleApp:
         code = self.blocks[plan["block_index"]]["code"]
         self._launch_execution(code, plan["runner"], plan["kind"], plan["kind"])
 
+    def run_tests(self):
+        if self.busy or self.stopping:
+            return
+        if not REPO_DIR.is_dir():
+            messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
+            return
+        detected = detect_test_command(REPO_DIR)
+        if not detected:
+            messagebox.showinfo(
+                "Run Tests",
+                'No test runner auto-detected in this repo.\nSet "test_cmd" in config.json (e.g. "pytest").',
+                parent=self.root,
+            )
+            return
+        code, runner, label = detected
+        self.hide_toast()
+        self._launch_execution(code, runner, "other", f"tests: {label}")
+
     def _apply_execution(self, payload):
         rc, reply, note, run_id, label, kind = payload[:6]
         has_err = payload[6] if len(payload) > 6 else (rc != 0)
@@ -4652,13 +4762,10 @@ class RepoCycleApp:
         self._streaming_active = False
         logger.info("Quit requested by user")
         self.hide_toast()
-        if getattr(self, "tray", None):
-            self.tray.stop()
         self._set_busy_controls(True)
         self._set_run_enabled(False)
         self.cancel_btn.config(state="disabled", bg=_YARU["disabled_bg"])
-        self.tray_btn.config(state="disabled", bg=_YARU["disabled_bg"])
-        self.root.title("Repo Cycle - Quitting...")
+        self.quit_btn.config(state="disabled", text="Quitting...", bg=_YARU["disabled_bg"])
         self._set_info("Stopping running tasks & LM Studio...", _YARU["red"])
 
         def worker():
