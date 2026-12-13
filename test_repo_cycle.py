@@ -544,22 +544,14 @@ class Enhancements(unittest.TestCase):
         self.assertIn("--- crash site context ---", reply_fail)
         self.assertIn("crash lines", note_fail)
 
-    def test_detect_test_command(self):
-        orig_cmd = r.CFG.get("test_cmd", "")
-        try:
-            r.CFG["test_cmd"] = ""
-            self.assertIsNone(r.detect_test_command(self.repo))
-            (self.repo / "package.json").write_text("{}", encoding="utf-8")
-            self.assertEqual(r.detect_test_command(self.repo)[2], "npm test")
-            (self.repo / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
-            self.assertEqual(r.detect_test_command(self.repo)[2], "cargo test")
-            (self.repo / "tests").mkdir()
-            (self.repo / "tests" / "run_all.py").write_text("print('ok')\n", encoding="utf-8")
-            self.assertEqual(r.detect_test_command(self.repo)[2], "tests/run_all.py")
-            r.CFG["test_cmd"] = "pytest -q"
-            self.assertEqual(r.detect_test_command(self.repo), ("pytest -q", "powershell", "pytest -q"))
-        finally:
-            r.CFG["test_cmd"] = orig_cmd
+    def test_removed_test_runner_and_tray_hooks(self):
+        self.assertNotIn("test_cmd", r.DEFAULT_CONFIG)
+        self.assertFalse(hasattr(r, "detect_test_command"))
+        self.assertFalse(hasattr(r.RepoCycleApp, "run_tests"))
+        self.assertTrue(hasattr(r.RepoCycleApp, "minimize_to_tray"))
+        tray = r._Win32TrayIcon(on_open=lambda: None, on_quit=lambda: None)
+        self.assertFalse(tray.active)
+        tray.stop()
 
     def test_run_snippet_streams_live_output(self):
         chunks = []
@@ -800,16 +792,7 @@ class Enhancements(unittest.TestCase):
         self.assertEqual(cls_names.count("run_task"), 0)
         self.assertEqual(r._ranges_for_target({"symbol": "run_task"}, fidx["cls.py"]), [(2, 3)])
 
-    def test_node_with_tests_dir_runs_npm_and_400_overflow_no_retry(self):
-        orig_cmd = r.CFG.get("test_cmd", "")
-        try:
-            r.CFG["test_cmd"] = ""
-            (self.repo / "package.json").write_text("{}", encoding="utf-8")
-            (self.repo / "tests").mkdir()
-            self.assertEqual(r.detect_test_command(self.repo)[2], "npm test")
-        finally:
-            r.CFG["test_cmd"] = orig_cmd
-
+    def test_400_overflow_no_retry(self):
         # Verify HTTP 400 context overflow aborts immediately (1 attempt, not 3)
         import io, urllib.error
         attempts = []

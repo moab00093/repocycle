@@ -83,7 +83,6 @@ DEFAULT_CONFIG: dict = {
     "allow_dirty_tree": False,       # override clean-tree rule in Scout prompts & patch warnings
     "watch_copy": True,              # monitor the clipboard for copied snippets
     "include_header": True,          # attach AGENTS.md + REPO MAP to Scout prompts
-    "test_cmd": "",                  # "" = auto-detect (tests/run_all.py, pytest, cargo test, npm test)
     "auto_run_inspects": True,       # automatically execute safe inspect/repo_map copies from AI Studio
 }
 
@@ -2667,44 +2666,6 @@ def extract_traceback_context(output: str, repo_dir: Path, radius: int = 12, max
     return "\n\n".join(blocks)
 
 
-def detect_test_command(repo_dir: Path) -> tuple[str, str, str] | None:
-    """Return (code, runner, label) for repo tests, or None if nothing is detected."""
-    configured = str(CFG.get("test_cmd") or "").strip()
-    if configured:
-        return configured, "powershell", configured
-    if not repo_dir.is_dir():
-        return None
-    if (repo_dir / "tests" / "run_all.py").is_file():
-        return (
-            "import runpy, sys\nsys.argv = ['tests/run_all.py']\nrunpy.run_path('tests/run_all.py', run_name='__main__')",
-            "python",
-            "tests/run_all.py",
-        )
-    if (repo_dir / "test_repo_cycle.py").is_file():
-        return (
-            "import runpy, sys\nsys.argv = ['test_repo_cycle.py']\nrunpy.run_path('test_repo_cycle.py', run_name='__main__')",
-            "python",
-            "test_repo_cycle.py",
-        )
-    if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file():
-        return (
-            "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-m', 'pytest']))",
-            "python",
-            "pytest",
-        )
-    if (repo_dir / "Cargo.toml").is_file():
-        return "cargo test", "powershell", "cargo test"
-    if (repo_dir / "package.json").is_file():
-        return "npm test", "powershell", "npm test"
-    if (repo_dir / "tests").is_dir():
-        return (
-            "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-m', 'pytest']))",
-            "python",
-            "pytest",
-        )
-    return None
-
-
 def run_snippet(
     code: str,
     runner: str,
@@ -3076,6 +3037,271 @@ def stop_lm_studio() -> None:
             logger.exception("Error running lms %s", " ".join(args))
 
 
+# === SYSTEM TRAY (Win32) ===
+class _Win32TrayIcon:
+    """Lightweight Windows notification-area icon using pure ctypes (no extra deps)."""
+
+    _WM_TRAY = 0x8001  # WM_APP + 1
+
+    def __init__(self, on_open, on_quit, tooltip: str = "Repo Cycle"):
+        self._on_open = on_open
+        self._on_quit = on_quit
+        self._tooltip = tooltip[:127]
+        self._hwnd = None
+        self._thread = None
+        self._ready_evt = threading.Event()
+        self.active = False
+
+    def start(self) -> bool:
+        if not (IS_WIN and user32 and kernel32):
+            return False
+        self._thread = threading.Thread(target=self._run, name="TrayThread", daemon=True)
+        self._thread.start()
+        self._ready_evt.wait(timeout=1.5)
+        return self.active
+
+    def stop(self) -> None:
+        hwnd = self._hwnd
+        if hwnd and user32:
+            try:
+                user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+        self.active = False
+
+    def _create_icon(self, gdi32) -> tuple[int, bool]:
+        try:
+            px = bytearray(16 * 16 * 4)
+            for y in range(16):
+                for x in range(16):
+                    dx = x - 7.5
+                    dy = y - 7.5
+                    d2 = dx * dx + dy * dy
+                    off = (y * 16 + x) * 4
+                    if d2 <= 30.25:  # inner orange circle (#E95420)
+                        px[off:off + 4] = bytes((0x20, 0x54, 0xE9, 0xFF))
+                    elif d2 <= 49.0:  # outer dark ring (#2C2428)
+                        px[off:off + 4] = bytes((0x28, 0x24, 0x2C, 0xFF))
+
+            class _ICONINFO(ctypes.Structure):
+                _fields_ = [
+                    ("fIcon", wintypes.BOOL),
+                    ("xHotspot", wintypes.DWORD),
+                    ("yHotspot", wintypes.DWORD),
+                    ("hbmMask", wintypes.HBITMAP),
+                    ("hbmColor", wintypes.HBITMAP),
+                ]
+
+            color_buf = (ctypes.c_ubyte * len(px)).from_buffer(px)
+            mask_buf = (ctypes.c_ubyte * 32)()
+            h_color = gdi32.CreateBitmap(16, 16, 1, 32, ctypes.byref(color_buf))
+            h_mask = gdi32.CreateBitmap(16, 16, 1, 1, ctypes.byref(mask_buf))
+            if h_color and h_mask:
+                ii = _ICONINFO(True, 0, 0, h_mask, h_color)
+                h_icon = user32.CreateIconIndirect(ctypes.byref(ii))
+                gdi32.DeleteObject(h_color)
+                gdi32.DeleteObject(h_mask)
+                if h_icon:
+                    return h_icon, True
+            if h_color:
+                gdi32.DeleteObject(h_color)
+            if h_mask:
+                gdi32.DeleteObject(h_mask)
+        except Exception:
+            pass
+        return user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR)), False
+
+    def _run(self) -> None:
+        h_icon = None
+        owns_icon = False
+        cls_name = f"RepoCycleTray_{os.getpid()}"
+        hinst = None
+        try:
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+            _WNDPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            )
+
+            class _WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", _WNDPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                    ("hIconSm", wintypes.HICON),
+                ]
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", wintypes.BYTE * 8),
+                ]
+
+            class _NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("hWnd", wintypes.HWND),
+                    ("uID", wintypes.UINT),
+                    ("uFlags", wintypes.UINT),
+                    ("uCallbackMessage", wintypes.UINT),
+                    ("hIcon", wintypes.HICON),
+                    ("szTip", ctypes.c_wchar * 128),
+                    ("dwState", wintypes.DWORD),
+                    ("dwStateMask", wintypes.DWORD),
+                    ("szInfo", ctypes.c_wchar * 256),
+                    ("uVersion", wintypes.UINT),
+                    ("szInfoTitle", ctypes.c_wchar * 64),
+                    ("dwInfoFlags", wintypes.DWORD),
+                    ("guidItem", _GUID),
+                    ("hBalloonIcon", wintypes.HICON),
+                ]
+
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+            user32.RegisterClassExW.restype = wintypes.ATOM
+            user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.DestroyWindow.argtypes = [wintypes.HWND]
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = wintypes.BOOL
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostQuitMessage.argtypes = [ctypes.c_int]
+            user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+            user32.LoadIconW.restype = wintypes.HICON
+            user32.DestroyIcon.argtypes = [wintypes.HICON]
+            user32.CreateIconIndirect.argtypes = [ctypes.c_void_p]
+            user32.CreateIconIndirect.restype = wintypes.HICON
+            user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            user32.RegisterWindowMessageW.restype = wintypes.UINT
+            user32.CreatePopupMenu.restype = wintypes.HMENU
+            user32.DestroyMenu.argtypes = [wintypes.HMENU]
+            user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+            user32.TrackPopupMenu.argtypes = [
+                wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+            ]
+            user32.TrackPopupMenu.restype = ctypes.c_int
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+            gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+            gdi32.CreateBitmap.restype = wintypes.HBITMAP
+            gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+
+            hinst = kernel32.GetModuleHandleW(None)
+            h_icon, owns_icon = self._create_icon(gdi32)
+            taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+            nid = _NOTIFYICONDATAW()
+
+            def show_menu(hwnd):
+                pt = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                user32.SetForegroundWindow(hwnd)
+                hmenu = user32.CreatePopupMenu()
+                if not hmenu:
+                    return
+                try:
+                    user32.AppendMenuW(hmenu, 0x0000, 1001, "Open Repo Cycle")
+                    user32.AppendMenuW(hmenu, 0x0800, 0, None)  # MF_SEPARATOR
+                    user32.AppendMenuW(hmenu, 0x0000, 1002, "Quit")
+                    cmd = user32.TrackPopupMenu(hmenu, 0x0002 | 0x0100 | 0x0080, pt.x, pt.y, 0, hwnd, None)
+                    user32.PostMessageW(hwnd, 0x0000, 0, 0)  # WM_NULL
+                finally:
+                    user32.DestroyMenu(hmenu)
+                if cmd == 1001:
+                    self._on_open()
+                elif cmd == 1002:
+                    self._on_quit()
+
+            def wndproc(hwnd, msg, wparam, lparam):
+                if taskbar_created and msg == taskbar_created:
+                    shell32.Shell_NotifyIconW(0x00000000, ctypes.byref(nid))  # NIM_ADD
+                    return 0
+                if msg == self._WM_TRAY:
+                    ev = lparam & 0xFFFF
+                    if ev in (0x0202, 0x0203):  # WM_LBUTTONUP, WM_LBUTTONDBLCLK
+                        self._on_open()
+                    elif ev == 0x0205:  # WM_RBUTTONUP
+                        show_menu(hwnd)
+                    return 0
+                if msg == 0x0010:  # WM_CLOSE
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == 0x0002:  # WM_DESTROY
+                    shell32.Shell_NotifyIconW(0x00000002, ctypes.byref(nid))  # NIM_DELETE
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc_ref = _WNDPROC(wndproc)
+            wc = _WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            if not user32.RegisterClassExW(ctypes.byref(wc)):
+                return
+
+            hwnd = user32.CreateWindowExW(0, cls_name, "RepoCycleTray", 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = 0x00000001 | 0x00000002 | 0x00000004  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+            nid.uCallbackMessage = self._WM_TRAY
+            nid.hIcon = h_icon
+            nid.szTip = self._tooltip
+            if shell32.Shell_NotifyIconW(0x00000000, ctypes.byref(nid)):
+                self.active = True
+            self._ready_evt.set()
+
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            logger.exception("Win32 tray icon thread failed")
+        finally:
+            self.active = False
+            self._hwnd = None
+            self._ready_evt.set()
+            if owns_icon and h_icon and user32:
+                try:
+                    user32.DestroyIcon(h_icon)
+                except Exception:
+                    pass
+            if hinst and user32:
+                try:
+                    user32.UnregisterClassW(cls_name, hinst)
+                except Exception:
+                    pass
+
+
 # === UI (Ubuntu Yaru Style) ===
 _YARU = {
     "bg": "#F5F4F2",
@@ -3167,11 +3393,11 @@ class RepoCycleApp:
         )
         self.git_pill.pack(side="left", padx=(0, 8))
 
-        self.quit_btn = self._mk_btn(
-            header, "Quit", self.quit_all,
-            bg=_YARU["red"], hover_bg=_YARU["red_hover"], fg="#FFFFFF", bold=True, padx=12, pady=4,
+        self.tray_btn = self._mk_btn(
+            header, "To Tray", self.minimize_to_tray,
+            bg=_YARU["header_btn"], hover_bg=_YARU["header_btn_hover"], fg="#F5F4F2", padx=10, pady=4,
         )
-        self.quit_btn.pack(side="right", padx=(6, 0))
+        self.tray_btn.pack(side="right", padx=(6, 0))
 
         self.cancel_btn = self._mk_btn(
             header, "Cancel", self.cancel_run,
@@ -3305,12 +3531,6 @@ class RepoCycleApp:
         self.run_btn.pack(side="left", padx=(8, 8))
         self._set_run_enabled(False)
 
-        self.test_btn = self._mk_btn(
-            actions, "Run Tests", self.run_tests,
-            bg=_YARU["blue"], hover_bg=_YARU["blue_hover"], fg="#FFFFFF", bold=True, padx=11, pady=5,
-        )
-        self.test_btn.pack(side="left", padx=(0, 10))
-
         self.allow_dirty_var = tk.BooleanVar(value=cfg_bool("allow_dirty_tree", False))
         tk.Checkbutton(
             actions, text="Allow dirty tree", variable=self.allow_dirty_var,
@@ -3362,7 +3582,7 @@ class RepoCycleApp:
         self.info = tk.Label(
             status_inner, justify="left", anchor="w", bg=_YARU["surface"],
             fg=_YARU["text"] if ok else _YARU["red"], font=("Segoe UI", 9), padx=10, pady=6,
-            text=("Ready. Clipboard Runner & Tests active (checking LLM...)." if ok
+            text=("Ready. Clipboard Runner active (checking LLM...)." if ok
                   else f"WARNING: repo_dir not found in config.json: {REPO_DIR}"),
         )
         self.info.pack(side="left", fill="x", expand=True)
@@ -3443,6 +3663,11 @@ class RepoCycleApp:
         self.root.after(6000, self._schedule_llm_poll)
         self.root.after(250, self._refresh_git_pill_async)
         self.root.after(5000, self._schedule_git_poll)
+        self.tray = _Win32TrayIcon(
+            on_open=lambda: self.ui_queue.put(("tray_restore", None)),
+            on_quit=lambda: self.ui_queue.put(("tray_quit", None)),
+        )
+        self.tray.start()
         if not ok:
             self.root.after(400, self.browse_repo)
         logger.info("RepoCycleApp started (repo=%s, model=%s)", REPO_DIR, CFG["model"])
@@ -3494,7 +3719,6 @@ class RepoCycleApp:
     def _set_busy_controls(self, busy: bool):
         self.busy = busy
         self._set_btn_enabled(self.load_btn, not busy)
-        self._set_btn_enabled(self.test_btn, not busy)
         self._set_btn_enabled(self.repo_map_btn, not busy)
         self._set_btn_enabled(self.browse_btn, not busy)
         self.include_header_cb.config(state="disabled" if busy else "normal")
@@ -3637,7 +3861,7 @@ class RepoCycleApp:
         elif action == "load":
             self._set_info("LLM did not finish loading — Scout remains disabled.", _YARU["amber"])
         else:
-            self._set_info("LLM unloaded — Scout disabled; Clipboard Runner & Tests active.", _YARU["muted"])
+            self._set_info("LLM unloaded — Scout disabled; Clipboard Runner active.", _YARU["muted"])
 
     def _on_reasoning_change(self, _event=None):
         val = self.reasoning_var.get().strip()
@@ -3802,8 +4026,22 @@ class RepoCycleApp:
         if not self.console_visible:
             self.toggle_console()
         self.root.deiconify()
+        try:
+            if self.root.state() == "iconic":
+                self.root.state("normal")
+        except Exception:
+            pass
         self.root.lift()
         self.root.focus_force()
+
+    def minimize_to_tray(self):
+        if self.stopping:
+            return
+        self.hide_toast()
+        if getattr(self, "tray", None) and self.tray.active:
+            self.root.withdraw()
+        else:
+            self.root.iconify()
 
     def show_toast(self, text: str, color: str = "#0E8420", border: str = "#0E8420",
                    show_run: bool = True, auto_hide_ms: int = 0):
@@ -4006,6 +4244,10 @@ class RepoCycleApp:
                     if kind == "quit_app":
                         quit_now = True
                         break
+                    elif kind == "tray_restore":
+                        self.bring_window_front()
+                    elif kind == "tray_quit":
+                        self.quit_all()
                     elif kind == "analysis_done":
                         self._apply_analysis(payload)
                     elif kind == "exec_done":
@@ -4340,24 +4582,6 @@ class RepoCycleApp:
         code = self.blocks[plan["block_index"]]["code"]
         self._launch_execution(code, plan["runner"], plan["kind"], plan["kind"])
 
-    def run_tests(self):
-        if self.busy or self.stopping:
-            return
-        if not REPO_DIR.is_dir():
-            messagebox.showerror("Config Error", f"repo_dir does not exist:\n{REPO_DIR}\nEdit {CONFIG_PATH}")
-            return
-        detected = detect_test_command(REPO_DIR)
-        if not detected:
-            messagebox.showinfo(
-                "Run Tests",
-                'No test runner auto-detected in this repo.\nSet "test_cmd" in config.json (e.g. "pytest").',
-                parent=self.root,
-            )
-            return
-        code, runner, label = detected
-        self.hide_toast()
-        self._launch_execution(code, runner, "other", f"tests: {label}")
-
     def _apply_execution(self, payload):
         rc, reply, note, run_id, label, kind = payload[:6]
         has_err = payload[6] if len(payload) > 6 else (rc != 0)
@@ -4428,10 +4652,13 @@ class RepoCycleApp:
         self._streaming_active = False
         logger.info("Quit requested by user")
         self.hide_toast()
+        if getattr(self, "tray", None):
+            self.tray.stop()
         self._set_busy_controls(True)
         self._set_run_enabled(False)
         self.cancel_btn.config(state="disabled", bg=_YARU["disabled_bg"])
-        self.quit_btn.config(state="disabled", text="Quitting...", bg=_YARU["disabled_bg"])
+        self.tray_btn.config(state="disabled", bg=_YARU["disabled_bg"])
+        self.root.title("Repo Cycle - Quitting...")
         self._set_info("Stopping running tasks & LM Studio...", _YARU["red"])
 
         def worker():
